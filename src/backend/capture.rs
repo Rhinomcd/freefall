@@ -1000,12 +1000,19 @@ impl Monitor {
         let name = target["name"].as_str().context("Missing monitor name")?;
         let mut scale = target["scale"].as_f64().unwrap_or(1.0);
         ensure!(scale.is_finite() && scale > 0.0, "Invalid monitor scale");
-        // Hyprland through 0.56 prints only two decimals for Wayland's 1/120 scale steps.
+        // Hyprland through 0.56.1 prints only two decimals for Wayland's 1/120 scale steps.
         let hundredths = scale * 100.0;
         if (hundredths - hundredths.round()).abs() < 1e-6 {
-            let snapped = (scale * 120.0).round() / 120.0;
-            if snapped > 0.0 && ((snapped * 100.0).round() - hundredths.round()).abs() < 1e-6 {
-                scale = snapped;
+            let size = |key: &str| target[key].as_u64().unwrap_or(0).saturating_mul(120);
+            let (w, h) = (size("width"), size("height"));
+            let steps =
+                || (1..=1200u64).filter(|k| ((*k as f64 / 1.2) - hundredths).abs() <= 0.5 + 1e-6);
+            let nearest = (scale * 120.0).round() as u64;
+            if let Some(k) = steps()
+                .find(|&k| w > 0 && h > 0 && w.is_multiple_of(k) && h.is_multiple_of(k))
+                .or_else(|| steps().find(|k| *k == nearest))
+            {
+                scale = k as f64 / 120.0;
             }
         }
         let dimension = |key: &str| -> Result<u32> {
