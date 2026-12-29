@@ -1011,8 +1011,56 @@ mod tests {
 
     fn slice_nal_type(encoded: &[u8]) -> Option<u8> {
         openh264::nal_units(encoded)
-            .map(|nal| nal[3] & 0x1f)
+            .filter_map(|nal| match nal {
+                [0, 0, 1, header, ..] | [0, 0, 0, 1, header, ..] => Some(header & 0x1f),
+                _ => None,
+            })
             .find(|kind| matches!(kind, 1 | 5))
+    }
+
+    #[test]
+    fn slice_nal_type_handles_annex_b_prefixes_and_missing_headers() {
+        assert_eq!(slice_nal_type(&[0, 0, 1, 0x41]), Some(1));
+        assert_eq!(slice_nal_type(&[0, 0, 0, 1, 0x65]), Some(5));
+        assert_eq!(slice_nal_type(&[0, 0, 1]), None);
+    }
+
+    fn assert_no_skipped_wide_frames(mut codec: FrameEncoder) -> Result<()> {
+        const WIDTH: usize = 3840;
+        let mut decoder = openh264::decoder::Decoder::new()?;
+        let mut seed = 1u32;
+        for frame in 1..=12 {
+            let mut data = vec![128; WIDTH * 720 * 3 / 2];
+            // Randomize every 16×16 luma block to exceed 3 Mbps without saturating 9 Mbps.
+            for band in data[..WIDTH * 720].chunks_mut(WIDTH * 16) {
+                for block in band[..WIDTH].chunks_mut(16) {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    block.fill(64 + (seed >> 25) as u8);
+                }
+                for row in 1..16 {
+                    band.copy_within(..WIDTH, row * WIDTH);
+                }
+            }
+            let packet = VideoFrame::i420(WIDTH as u32, 720, data)?.to_wire_bytes()?;
+            let encoded = codec.encode_packet(packet)?;
+            assert!(!encoded.is_empty(), "skipped wide frame {frame}");
+            let picture = decoder.decode(&encoded)?.context("missing wide frame")?;
+            assert_eq!(picture.dimensions(), (WIDTH, 720), "wide frame {frame}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changing_wide_frames_encode_without_skips() -> Result<()> {
+        assert_no_skipped_wide_frames(FrameEncoder::default())
+    }
+
+    #[test]
+    fn changing_wide_frames_encode_without_skips_after_resize() -> Result<()> {
+        let mut codec = FrameEncoder::default();
+        let first = codec.encode_packet(striped_frame(1280, 0)?)?;
+        assert!(!first.is_empty());
+        assert_no_skipped_wide_frames(codec)
     }
 
     #[test]

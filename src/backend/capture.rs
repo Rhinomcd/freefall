@@ -299,22 +299,27 @@ fn detect_compositor(env: DisplayEnv<'_>) -> Compositor {
 pub(crate) const MAX_VIDEO_WIDTH: u32 = 3840;
 
 pub(crate) fn scale_screen(width: u32, height: u32) -> Result<Screen> {
+    check_video_width(scale_screen_unbounded(width, height)?)
+}
+
+fn check_video_width(screen: Screen) -> Result<Screen> {
+    let even_width = screen.width;
+    ensure!(
+        even_width <= MAX_VIDEO_WIDTH,
+        "Capture area would require {even_width}×720 video, exceeding the {MAX_VIDEO_WIDTH}-pixel width limit. Share a narrower or single display"
+    );
+    Ok(screen)
+}
+
+fn scale_screen_unbounded(width: u32, height: u32) -> Result<Screen> {
     ensure!(
         (1..=65536).contains(&width) && (1..=65536).contains(&height),
         "Invalid monitor size"
     );
     let scaled_width = (f64::from(width) * 720.0 / f64::from(height)).round() as u32;
-    ensure!(
-        (2..=8192).contains(&scaled_width),
-        "Unsupported display aspect ratio"
-    );
-    let even_width = scaled_width.next_multiple_of(2);
-    ensure!(
-        even_width <= MAX_VIDEO_WIDTH,
-        "Desktop would require {even_width}×720. OpenH264 supports up to {MAX_VIDEO_WIDTH} pixels wide. Select one display"
-    );
+    ensure!(scaled_width >= 2, "Unsupported display aspect ratio");
     Ok(Screen {
-        width: even_width,
+        width: scaled_width.next_multiple_of(2),
         height: 720,
         ink: false,
     })
@@ -655,26 +660,13 @@ impl Monitor {
         }
     }
 
-    pub async fn detect(compositor: Compositor) -> Result<Self> {
-        Self::detect_with(compositor, &Monitors::Focused).await
-    }
-
     pub async fn detect_with(compositor: Compositor, monitors: &Monitors) -> Result<Self> {
         match compositor {
             Compositor::Hyprland => {
                 let data = run("hyprctl", &["monitors", "-j"]).await?;
                 Self::hyprland(&serde_json::from_str(&data)?, monitors)
             }
-            Compositor::Niri => {
-                let target = Self::focused_output().await?;
-                if !target.is_null()
-                    && let Some(output) = Self::niri(&target, None)?
-                {
-                    return Ok(Self::grim_output(output));
-                }
-                let data = run("niri", &["msg", "-j", "outputs"]).await?;
-                Self::niri_outputs(&data)
-            }
+            Compositor::Niri => Self::detect_niri(None).await,
             Compositor::Umbriel => {
                 let data = run("umbriel", &["outputs", "--json"]).await?;
                 Self::umbriel(&serde_json::from_str(&data)?, monitors)
@@ -1262,7 +1254,7 @@ impl Monitor {
             logical_rect: Some((x, y, width, height)),
             offset: (x, y),
             dimensions: Arc::new(RwLock::new((width, height))),
-            screen: scale_screen(width, height)?,
+            screen: scale_screen_unbounded(width, height)?,
             ..Self::default_for(Compositor::KdeWayland)
         };
         monitor.split_workspace(outputs);
@@ -1345,13 +1337,32 @@ impl Monitor {
         Some(Self::grim_output(output))
     }
 
-    fn niri_outputs(data: &str) -> Result<Self> {
+    pub(super) async fn detect_niri(session_screen: Option<Screen>) -> Result<Self> {
+        let target = Self::focused_output().await?;
+        if !target.is_null()
+            && let Some(output) = Self::niri(&target, None)?
+        {
+            return Self::niri_monitor(output, session_screen);
+        }
+        let data = run("niri", &["msg", "-j", "outputs"]).await?;
+        Self::niri_outputs(&data, session_screen)
+    }
+
+    fn niri_monitor(mut output: GrimOutput<'_>, session_screen: Option<Screen>) -> Result<Self> {
+        output.screen = match session_screen {
+            Some(screen) => screen,
+            None => check_video_width(output.screen)?,
+        };
+        Ok(Self::grim_output(output))
+    }
+
+    fn niri_outputs(data: &str, session_screen: Option<Screen>) -> Result<Self> {
         let outputs = serde_json::from_str(data)?;
         let first = Self::enabled_outputs(&outputs)?
             .into_iter()
             .next()
             .context("No enabled Niri output")?;
-        Ok(Self::grim_output(first))
+        Self::niri_monitor(first, session_screen)
     }
 
     fn enabled_outputs(outputs: &BTreeMap<String, Value>) -> Result<Vec<GrimOutput<'_>>> {
@@ -1399,7 +1410,7 @@ impl Monitor {
             name,
             offset: (logical.x, logical.y),
             dimensions: (logical.width, logical.height),
-            screen: scale_screen(logical.width, logical.height)?,
+            screen: scale_screen_unbounded(logical.width, logical.height)?,
             transform: logical.transform,
         }))
     }
@@ -2437,10 +2448,14 @@ mod tests {
             let screen = scale_screen(width, 1440)?;
             assert_eq!((screen.width, screen.height), (expected, 720));
         }
-        for (width, height) in [(7682, 1440), (3841, 720)] {
+        for (width, height, expected) in
+            [(7682, 1440, 3842), (3841, 720, 3842), (16384, 720, 16384)]
+        {
             assert_eq!(
                 scale_screen(width, height).unwrap_err().to_string(),
-                "Desktop would require 3842×720. OpenH264 supports up to 3840 pixels wide. Select one display"
+                format!(
+                    "Capture area would require {expected}×720 video, exceeding the 3840-pixel width limit. Share a narrower or single display"
+                )
             );
         }
         Ok(())
@@ -2495,6 +2510,14 @@ mod tests {
         assert_eq!(preview.logical_rect, Some((0, 0, 3640, 1920)));
         assert_eq!((preview.screen.width, preview.screen.height), (1366, 720));
         assert_unstretched(&preview, &outputs);
+
+        let wide = [
+            ("DP-1".to_owned(), (0, 0, 3840, 1080)),
+            ("DP-2".to_owned(), (3840, 0, 3840, 1080)),
+        ];
+        let preview = Monitor::workspace_preview(&wide)?;
+        assert_eq!((preview.screen.width, preview.screen.height), (5120, 720));
+        assert_unstretched(&preview, &wide);
 
         let portrait = vec![("HDMI-A-1".to_owned(), (2560, 0, 1080, 1920))];
         let single = Monitor::workspace_preview(&portrait)?;
@@ -2771,6 +2794,26 @@ mod tests {
     }
 
     #[test]
+    fn niri_only_limits_the_initial_capture_width() -> Result<()> {
+        let outputs = json!({
+            "DP-1":{"name":"DP-1","logical":{"x":0,"y":0,"width":2560,"height":1440,"transform":"Normal"}},
+            "DP-2":{"name":"DP-2","logical":{"x":2560,"y":0,"width":3840,"height":600,"transform":"Normal"}}
+        });
+        let data = outputs.to_string();
+        assert_eq!(Monitor::niri_names(&data)?, ["DP-1", "DP-2"]);
+        let first = Monitor::niri_outputs(&data, None)?;
+        assert_eq!(first.output.as_deref(), Some("DP-1"));
+        let strip = first
+            .niri_change(&outputs["DP-2"])?
+            .context("focus change")?;
+        assert_eq!(strip.logical_rect, Some((2560, 0, 3840, 600)));
+        assert_eq!((strip.screen.width, strip.screen.height), (1280, 720));
+        let strip_only = json!({"DP-2":outputs["DP-2"]});
+        assert!(Monitor::niri_outputs(&strip_only.to_string(), None).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn niri_fallback_skips_disabled_outputs_and_validates_geometry() -> Result<()> {
         let mut outputs = json!({
             "HDMI-A-1":{"name":"HDMI-A-1","logical":{"x":1920,"y":0,"width":1920,"height":1080,"transform":"Normal"}},
@@ -2778,7 +2821,7 @@ mod tests {
             "DP-1":{"name":"DP-1","logical":null}
         });
         assert_eq!(
-            Monitor::niri_outputs(&outputs.to_string())?
+            Monitor::niri_outputs(&outputs.to_string(), None)?
                 .output
                 .as_deref(),
             Some("DP-2")
@@ -2794,22 +2837,22 @@ mod tests {
             json!({"name":"DP-1","logical":outputs["HDMI-A-1"]["logical"]}),
         ] {
             outputs["DP-2"] = invalid;
-            assert!(Monitor::niri_outputs(&outputs.to_string()).is_err());
+            assert!(Monitor::niri_outputs(&outputs.to_string(), None).is_err());
         }
         outputs["DP-2"] = json!({"name":"DP-2","logical":null});
         assert_eq!(
-            Monitor::niri_outputs(&outputs.to_string())?.offset,
+            Monitor::niri_outputs(&outputs.to_string(), None)?.offset,
             (1920, 0)
         );
         outputs["DP-2"]["logical"] = outputs["HDMI-A-1"]["logical"].clone();
         outputs["HDMI-A-1"]["logical"]["transform"] = json!("unknown");
-        assert!(Monitor::niri_outputs(&outputs.to_string()).is_err());
+        assert!(Monitor::niri_outputs(&outputs.to_string(), None).is_err());
         outputs["HDMI-A-1"]["logical"]["transform"] = json!("Normal");
         outputs["HDMI-A-1"]["logical"]["width"] = json!(0);
-        assert!(Monitor::niri_outputs(&outputs.to_string()).is_err());
+        assert!(Monitor::niri_outputs(&outputs.to_string(), None).is_err());
         outputs["DP-2"]["logical"] = Value::Null;
         outputs["HDMI-A-1"]["logical"] = Value::Null;
-        assert!(Monitor::niri_outputs(&outputs.to_string()).is_err());
+        assert!(Monitor::niri_outputs(&outputs.to_string(), None).is_err());
         Ok(())
     }
 

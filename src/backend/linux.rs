@@ -531,8 +531,7 @@ impl Linux {
         }
         self.capture.send_replace(None);
         if self.focus_uncertain {
-            let mut next = Monitor::detect(Compositor::Niri).await?;
-            next.screen = self.monitor.screen;
+            let next = Monitor::detect_niri(Some(self.monitor.screen)).await?;
             self.pin(next);
         }
         let next = &self.monitor;
@@ -2106,9 +2105,10 @@ mod display_tests {
             "NIRI_SOCKET",
             async {
                 let (mut linux, capture) =
-                    Linux::new(Monitor::detect(Compositor::Niri).await?, None, false);
-                let other = json!({"name":"DP-3","logical":{"x":0,"y":0,"width":1080,"height":1920,"transform":"90"}});
+                    Linux::new(Monitor::detect_niri(None).await?, None, false);
+                let other = json!({"name":"DP-3","logical":{"x":0,"y":0,"width":3840,"height":600,"transform":"Normal"}});
                 fs::write("focus", other.to_string())?;
+                assert!(Monitor::detect_niri(None).await.is_err());
                 linux.restore_display(&mut None).await?;
                 assert_eq!(capture.niri_output()?.as_deref(), Some("DP-2"));
                 assert_eq!(capture.current_epoch(), Some(1));
@@ -2147,6 +2147,7 @@ mod display_tests {
                 linux.restore_display(&mut None).await?;
                 assert_eq!(capture.niri_output()?.as_deref(), Some("DP-3"));
                 assert_eq!(capture.current_epoch(), Some(3));
+                assert_eq!(linux.monitor.screen.width, 1280);
                 fs::write("focus", changed.to_string())?;
                 fs::write("outputs", json!({"DP-2":changed}).to_string())?;
                 linux.restore_display(&mut None).await?;

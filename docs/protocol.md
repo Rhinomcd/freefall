@@ -62,7 +62,7 @@ The 16 KiB budget applies only to the shortcut list and is set by Freefall. In o
 
 | Stream | Client behavior |
 | --- | --- |
-| Video | Send-only H.264 at 90 kHz, packetization mode 1. The native worker targets 3 Mbps at 1280×720 and scales the OpenH264 target with pixel count, clamped to 3–9 Mbps. Chrome uses a canvas stream. |
+| Video | Send-only H.264 at 90 kHz, packetization mode 1. At a nominal 15 fps, the native worker targets 3 Mbps at 1280×720 and scales the OpenH264 bitrate with pixel count, clamped to 3–9 Mbps. Chrome uses a canvas stream. |
 | Audio | Send/receive Opus negotiated as `opus/48000/2`. The Rust source sends 20 ms frames from mono PCM, an input WAV or silence. With both desktop inputs enabled (Linux or Windows) it also offers a send-only `system-audio` track. |
 | Commands | A pre-negotiated ordered SCTP channel with ID 0 and an empty label, matching `transport.dcid`. Messages use UTF-8 JSON except for binary history pages when task memory is enabled. |
 
