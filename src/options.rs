@@ -2759,6 +2759,46 @@ argv = ["uname", "-sm"]
     }
 
     #[test]
+    fn saved_regions_apply_only_to_linux_and_full_opts_out() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("freefall");
+        fs::create_dir(&config)?;
+        let load = |args: &[&str]| -> Result<Options> {
+            let mut opts =
+                Options::try_parse_from(std::iter::once("freefall").chain(args.iter().copied()))?;
+            opts.load_session_config_in(Some(dir.path()))?;
+            opts.validate()?;
+            Ok(opts)
+        };
+        fs::write(config.join("session.json"), r#"{"region":"center"}"#)?;
+        assert_eq!(load(&[])?.region(), None);
+        fs::write(config.join("config.toml"), "region = 'center'")?;
+        for mode in ["sandbox", "windows", "android", "ios", "webos"] {
+            assert_eq!(load(&["--mode", mode])?.region(), None);
+        }
+        assert_eq!(load(&["--demo"])?.region(), None);
+        assert!(
+            load(&["--demo", "--region", "center"])
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("--region")
+        );
+        assert_eq!(
+            load(&["--mode", "linux", "--demo"])?.region(),
+            Some(CaptureRegion::Center)
+        );
+        assert_eq!(
+            load(&["--mode", "linux", "--demo", "--region", "FuLL"])?.region(),
+            None
+        );
+        assert_eq!(load(&["--mode", "ios", "--region", "full"])?.region(), None);
+        fs::write(config.join("config.toml"), "region = 'full'")?;
+        assert_eq!(load(&["--mode", "linux"])?.region(), None);
+        Ok(())
+    }
+
+    #[test]
     fn region_requires_one_linux_output() {
         for mode in ["sandbox", "windows", "android", "ios", "webos"] {
             let opts = Options::parse_from(["freefall", "--mode", mode, "--region", "center"]);

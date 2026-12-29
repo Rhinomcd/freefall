@@ -1945,7 +1945,8 @@ impl Linux {
 #[cfg(all(test, target_os = "linux"))]
 mod display_tests {
     use super::*;
-    use crate::{backend::Backend, input_fixture::*, renderer::Request};
+    use crate::{backend::Backend, input_fixture::*, options::Options, renderer::Request};
+    use clap::Parser;
     use std::fs;
 
     const DP3: &str =
@@ -1997,6 +1998,78 @@ mod display_tests {
     }
 
     #[test]
+    fn full_size_niri_region_and_named_monitor_stay_on_selected_output() -> Result<()> {
+        isolated_on(
+            "backend::linux::display_tests::full_size_niri_region_and_named_monitor_stay_on_selected_output",
+            "NIRI_SOCKET",
+            async {
+                let dp2 = r#"{"name":"DP-2","logical":{"x":0,"y":0,"width":1920,"height":1080,"transform":"Normal"}}"#;
+                fs::write("outputs", format!(r#"{{"DP-2":{dp2},"DP-3":{DP3}}}"#))?;
+                for (flag, value) in [("--region", "center"), ("--monitors", "DP-2")] {
+                    fs::write("focus", dp2)?;
+                    let mut opts = Options::parse_from([
+                        "freefall",
+                        "--mode",
+                        "linux",
+                        "--no-overlay",
+                        flag,
+                        value,
+                    ]);
+                    opts.actions = niri_action_options()?.actions;
+                    let mut desktop = Backend::open(&opts).await?;
+                    assert!(!desktop.capture.is_cropped());
+                    desktop.renderer = Some(Renderer::sandbox(false)?);
+                    fs::write("focus", DP3)?;
+                    desktop
+                        .execute(&json!({"type":"computer.text","text":"@ff next"}))
+                        .await?;
+                    desktop.restore_display().await?;
+                    assert_eq!(desktop.capture.niri_output()?.as_deref(), Some("DP-2"));
+                }
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn cropped_capture_uses_named_output_and_rejects_size_changes() -> Result<()> {
+        isolated_on(
+            "backend::linux::display_tests::cropped_capture_uses_named_output_and_rejects_size_changes",
+            "NIRI_SOCKET",
+            async {
+                let mut opts = linux_options();
+                opts.loaded_config.region = Some("-1920,0 1280x1440".parse()?);
+                let desktop = Backend::open(&opts).await?;
+                let image = image::RgbImage::from_fn(1280, 720, |x, _| {
+                    if (320..960).contains(&x) {
+                        image::Rgb([0, 255, 0])
+                    } else {
+                        image::Rgb([255, 0, 0])
+                    }
+                });
+                image.save("screen.jpg")?;
+                let frame = image::load_from_memory(&desktop.capture.jpeg().await?)?.into_rgb8();
+                assert_eq!(frame.dimensions(), (640, 720));
+                assert!(frame.get_pixel(10, 360)[1] > 240 && frame.get_pixel(630, 360)[1] > 240);
+                assert!(fs::read_to_string("calls")?.contains("-o DP-2 -s 0.5 -"));
+                image::RgbImage::new(640, 720).save("screen.jpg")?;
+                assert!(
+                    desktop
+                        .capture
+                        .jpeg()
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                        .contains("size changed")
+                );
+                fs::remove_file("screen.jpg")?;
+                assert!(desktop.capture.jpeg().await.is_err());
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
     fn cropped_hyprland_click_warps_and_moves_the_bound_pointer() -> Result<()> {
         isolated_on(
             "backend::linux::display_tests::cropped_hyprland_click_warps_and_moves_the_bound_pointer",
@@ -2031,6 +2104,15 @@ mod display_tests {
                 let mut opts = linux_options();
                 let fallback = Backend::open(&opts).await?;
                 assert_eq!((fallback.screen.width, fallback.screen.height), (1280, 720));
+                for selector in ["DP-1", "all"] {
+                    opts.set_monitors(selector.parse()?);
+                    let error = Backend::open(&opts)
+                        .await
+                        .err()
+                        .context("Unexpected fallback")?;
+                    assert!(error.to_string().contains("swaymsg"), "{error:#}");
+                }
+                opts.set_monitors("focused".parse()?);
                 opts.loaded_config.region = Some("center".parse()?);
                 let error = Backend::open(&opts)
                     .await

@@ -425,6 +425,22 @@ mod tests {
     }
 
     #[test]
+    fn video_limits_apply_only_to_shared_geometry() -> Result<()> {
+        let list = json!([
+            {"active":true,"name":"strip","focused":true,"rect":{"x":0,"y":0,"width":16384,"height":720}},
+            {"active":true,"name":"main","rect":{"x":0,"y":720,"width":1920,"height":1080}}
+        ]);
+        assert!(Monitor::sway(&list, &Monitors::Focused).is_err());
+        let named = Monitor::sway(&list, &Monitors::Select("main".into()))?;
+        assert_eq!(named.output.as_deref(), Some("main"));
+        let outputs = Monitor::sway_outputs(&list)?;
+        let rect = (7552, 0, 1280, 720);
+        let cropped = Monitor::resolve_rect(&outputs, &Monitors::Focused, rect, false)?;
+        assert_eq!(cropped.logical_rect, Some(rect));
+        Ok(())
+    }
+
+    #[test]
     fn active_windows_clip_to_largest_intersection_or_selected_output() -> Result<()> {
         let outputs = [
             GrimOutput::new(Compositor::Hyprland, "A", (-1920, 0, 1920, 1080))?,

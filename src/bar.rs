@@ -10846,6 +10846,37 @@ mod tests {
     }
 
     #[test]
+    fn saved_all_monitors_with_region_allows_bar_relaunch_but_blocks_connect() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("freefall");
+        std::fs::create_dir(&config)?;
+        std::fs::write(config.join("config.toml"), "region = 'center'")?;
+        let launch = || -> Result<BarState> {
+            let mut opts = Options::parse_from(["freefall", "--mode", "linux", "--bar"]);
+            opts.load_session_config_in(Some(dir.path()))?;
+            opts.validate()?;
+            Ok(BarState::new(opts))
+        };
+        let mut state = launch()?;
+        state.settings.monitors = Monitors::All;
+        state.settings.save_now().expect("save all monitors");
+        let mut state = launch()?;
+        let session = state.session_options(None);
+        assert_eq!(session.monitors(), Monitors::All);
+        let error = session.validate_region().unwrap_err().to_string();
+        assert!(error.contains("config.toml") && error.contains("--region full"));
+        #[cfg(target_os = "linux")]
+        for target in [Mode::Ios, Mode::Webos, Mode::Linux] {
+            state.select_mode(target);
+            let opts = state.session_options(None);
+            assert_eq!(opts.mode, target);
+            assert_eq!(opts.validate_region().is_err(), target == Mode::Linux);
+        }
+        state.monitors = Monitors::Focused;
+        state.session_options(None).validate_region()
+    }
+
+    #[test]
     fn save_bar_defaults_preserves_mic_and_wake_under_chromium_transport() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let config_dir = dir.path().join("freefall");
