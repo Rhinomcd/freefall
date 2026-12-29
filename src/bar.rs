@@ -7961,6 +7961,9 @@ impl BarApp {
                     }
                 });
             });
+            if self.state.base_opts.region().is_some() {
+                ui.small("Regions need one monitor. To share all, start with --region full.");
+            }
         }
 
         #[cfg(any(windows, test))]

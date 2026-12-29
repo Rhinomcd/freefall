@@ -250,35 +250,32 @@ impl Backend {
                         && matches!(monitors, crate::options::Monitors::Select(_)))
                 {
                     eprintln!(
-                        "[LINUX] --monitors {monitors} requires X11, Hyprland, Sway, or Umbriel; using the default capture"
+                        "[LINUX] --monitors {monitors} requires X11, Hyprland, Sway, Umbriel or a named output on Niri. Using the default capture"
                     );
                 }
-                #[cfg(target_os = "linux")]
-                let (monitor, portal_input) = if let Some(region) = opts.region() {
-                    (
-                        Monitor::detect_region(compositor, &monitors, region).await?,
+                let (monitor, portal_input) = match opts.region() {
+                    Some(region) => (
+                        Monitor::detect_region(compositor, &monitors, region)
+                            .await
+                            .with_context(|| {
+                                format!("Cannot apply {} ({region})", opts.region_source())
+                            })?,
                         None,
-                    )
-                } else if compositor.uses_portal() && !opts.print_context && !opts.demo {
-                    let opened = portal::open(opts.portal_input(), opts.fps()).await?;
-                    let mut monitor = Monitor::from_portal(compositor, &opened);
-                    if compositor == Compositor::KdeWayland {
-                        split_kde_workspace(&mut monitor).await;
+                    ),
+                    #[cfg(target_os = "linux")]
+                    None if compositor.uses_portal() && !opts.print_context && !opts.demo => {
+                        let opened = portal::open(opts.portal_input(), opts.fps()).await?;
+                        let mut monitor = Monitor::from_portal(compositor, &opened);
+                        if compositor == Compositor::KdeWayland {
+                            split_kde_workspace(&mut monitor).await;
+                        }
+                        (monitor, opened.input)
                     }
-                    (monitor, opened.input)
-                } else if compositor == Compositor::KdeWayland && opts.demo {
-                    (kde_preview_monitor().await, None)
-                } else {
-                    (Monitor::detect_with(compositor, &monitors).await?, None)
-                };
-                #[cfg(not(target_os = "linux"))]
-                let (monitor, portal_input) = if let Some(region) = opts.region() {
-                    (
-                        Monitor::detect_region(compositor, &monitors, region).await?,
-                        None,
-                    )
-                } else {
-                    (Monitor::detect_with(compositor, &monitors).await?, None)
+                    #[cfg(target_os = "linux")]
+                    None if compositor == Compositor::KdeWayland && opts.demo => {
+                        (kde_preview_monitor().await, None)
+                    }
+                    None => (Monitor::detect_with(compositor, &monitors).await?, None),
                 };
                 let typewriter = opts.typewriter_enabled();
                 let renderer = if opts.overlay() {

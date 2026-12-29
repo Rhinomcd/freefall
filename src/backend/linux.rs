@@ -334,7 +334,7 @@ impl Linux {
         self.monitor.compositor == Compositor::Niri
     }
     fn follows_niri_focus(&self) -> bool {
-        self.niri() && self.monitor.crop_in_output().is_none()
+        self.niri() && !self.monitor.pinned
     }
     fn hyprland(&self) -> bool {
         self.monitor.compositor == Compositor::Hyprland
@@ -2118,7 +2118,7 @@ mod display_tests {
                     .await
                     .err()
                     .context("Unexpected full output")?;
-                assert!(error.to_string().contains("swaymsg"));
+                assert!(format!("{error:#}").contains("swaymsg"));
                 Ok(())
             },
         )

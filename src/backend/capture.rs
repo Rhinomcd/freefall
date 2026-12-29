@@ -367,10 +367,9 @@ pub enum OutputTransform {
 pub(super) struct GrimOutput<'a> {
     compositor: Compositor,
     name: &'a str,
-    offset: (i32, i32),
-    dimensions: (u32, u32),
-    screen: Screen,
+    rect: Rect,
     transform: OutputTransform,
+    pinned: bool,
 }
 
 /// One output of a capture that spans several outputs, in logical layout coordinates.
@@ -576,6 +575,7 @@ impl WindowsCaptureTarget {
 
 #[derive(Clone)]
 pub struct Monitor {
+    pub pinned: bool,
     pub transform: OutputTransform,
     pub compositor: Compositor,
     pub output: Option<String>,
@@ -626,6 +626,7 @@ impl Monitor {
             #[cfg(target_os = "linux")]
             x11: None,
             hyprland_tiles: None,
+            pinned: false,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
         }
     }
@@ -650,6 +651,7 @@ impl Monitor {
             #[cfg(target_os = "linux")]
             x11: None,
             hyprland_tiles: None,
+            pinned: false,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
         }
     }
@@ -666,22 +668,22 @@ impl Monitor {
             }
             Compositor::Sway => match run("swaymsg", &["-t", "get_outputs"]).await {
                 Ok(data) => Self::sway(&serde_json::from_str(&data)?, monitors),
-                Err(_) => Ok(Self::default_for(Compositor::Sway)),
+                Err(_) if monitors.is_primary_or_focused() => {
+                    Ok(Self::default_for(Compositor::Sway))
+                }
+                Err(err) => Err(err),
             },
             Compositor::Niri => {
                 if let Monitors::Select(name) = monitors {
                     let data = run("niri", &["msg", "-j", "outputs"]).await?;
                     let list = serde_json::from_str(&data)?;
-                    return Ok(Self::grim_output(GrimOutput::select(
-                        &Self::enabled_outputs(&list)?,
-                        name,
-                    )?));
+                    return GrimOutput::select(&Self::enabled_outputs(&list)?, name)?.monitor();
                 }
                 let target = Self::focused_output().await?;
                 if !target.is_null()
                     && let Some(output) = Self::niri(&target, None)?
                 {
-                    return Ok(Self::grim_output(output));
+                    return output.monitor();
                 }
                 let data = run("niri", &["msg", "-j", "outputs"]).await?;
                 Self::niri_outputs(&data)
@@ -707,6 +709,7 @@ impl Monitor {
                     dimensions: Arc::new(RwLock::new(b.size())),
                     screen: layout.screen,
                     x11: Some(desktop),
+                    pinned: matches!(monitors, Monitors::Select(_)),
                     ..Self::default_for(Compositor::X11)
                 })
             }
@@ -821,6 +824,7 @@ impl Monitor {
                 #[cfg(target_os = "linux")]
                 x11: None,
                 hyprland_tiles: None,
+                pinned: matches!(selection, Monitors::Select(_)),
                 wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
             });
         }
@@ -880,6 +884,7 @@ impl Monitor {
             #[cfg(target_os = "linux")]
             x11: None,
             hyprland_tiles: None,
+            pinned: false,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
         })
     }
@@ -979,6 +984,7 @@ impl Monitor {
             #[cfg(target_os = "linux")]
             x11: None,
             hyprland_tiles: None,
+            pinned: false,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_AUTO)),
         })
     }
@@ -1024,16 +1030,13 @@ impl Monitor {
             .context("No Hyprland monitor")?;
         let (name, rect) = Self::hyprland_rect(target)?;
         match monitors {
-            Monitors::Focused | Monitors::Primary => Ok(Self::grim_output(GrimOutput::new(
-                Compositor::Hyprland,
-                name,
-                rect,
-            )?)),
+            Monitors::Focused | Monitors::Primary => {
+                GrimOutput::new(Compositor::Hyprland, name, rect)?.monitor()
+            }
             Monitors::All => Self::hyprland_all(outputs, name),
-            Monitors::Select(selector) => Ok(Self::grim_output(GrimOutput::select(
-                &Self::hyprland_outputs(list)?,
-                selector,
-            )?)),
+            Monitors::Select(selector) => {
+                GrimOutput::select(&Self::hyprland_outputs(list)?, selector)?.monitor()
+            }
         }
     }
 
@@ -1103,16 +1106,8 @@ impl Monitor {
     fn layout(compositor: Compositor, shown: &[(&str, Rect)], focused: &str) -> Result<Self> {
         let (x, y, w, h) =
             bounding_rect(shown.iter().map(|(_, rect)| *rect)).context("Invalid monitor layout")?;
-        let offset = (x, y);
         let names = shown.iter().map(|(n, _)| *n).collect::<Vec<_>>().join("+");
-        let mut monitor = Self::grim_output(GrimOutput {
-            compositor,
-            name: &names,
-            offset,
-            dimensions: (w, h),
-            screen: scale_screen(w, h)?,
-            transform: OutputTransform::Normal,
-        });
+        let mut monitor = GrimOutput::new(compositor, &names, (x, y, w, h))?.monitor()?;
         monitor.output = None;
         monitor.output_rect = None;
         monitor.outputs = shown
@@ -1270,17 +1265,14 @@ impl Monitor {
         }
     }
 
-    pub(super) fn niri_replacement(&self, mut output: GrimOutput<'_>) -> Option<Self> {
-        let (x, y) = output.offset;
-        let (w, h) = output.dimensions;
+    pub(super) fn niri_replacement(&self, output: GrimOutput<'_>) -> Option<Self> {
         if self.output.as_deref() == Some(output.name)
-            && self.logical_rect == Some((x, y, w, h))
+            && self.logical_rect == Some(output.rect)
             && self.transform == output.transform
         {
             return None;
         }
-        output.screen = self.screen;
-        Some(Self::grim_output(output))
+        Some(Self::grim_output(output, output.rect, self.screen))
     }
 
     fn niri_outputs(data: &str) -> Result<Self> {
@@ -1289,7 +1281,7 @@ impl Monitor {
             .into_iter()
             .next()
             .context("No enabled Niri output")?;
-        Ok(Self::grim_output(first))
+        first.monitor()
     }
 
     fn enabled_outputs(outputs: &BTreeMap<String, Value>) -> Result<Vec<GrimOutput<'_>>> {
@@ -1332,49 +1324,44 @@ impl Monitor {
         }
         ensure!(logical.is_object(), "Invalid Niri logical geometry");
         let logical = Logical::deserialize(logical).context("Invalid Niri logical geometry")?;
-        Ok(Some(GrimOutput {
-            compositor: Compositor::Niri,
+        let mut output = GrimOutput::new(
+            Compositor::Niri,
             name,
-            offset: (logical.x, logical.y),
-            dimensions: (logical.width, logical.height),
-            screen: scale_screen(logical.width, logical.height)?,
-            transform: logical.transform,
-        }))
+            (logical.x, logical.y, logical.width, logical.height),
+        )?;
+        output.transform = logical.transform;
+        Ok(Some(output))
     }
 
-    fn grim_output(output: GrimOutput<'_>) -> Self {
+    fn grim_output(output: GrimOutput<'_>, rect @ (x, y, w, h): Rect, screen: Screen) -> Self {
         let GrimOutput {
             compositor,
             name,
-            offset,
-            dimensions: (w, h),
-            screen,
             transform,
+            ..
         } = output;
-        println!(
-            "[LINUX] {compositor:?} monitor {name}: {w}x{h} at {offset:?} -> {}x{}",
-            screen.width, screen.height
-        );
+        if rect == output.rect {
+            println!(
+                "[LINUX] {compositor:?} monitor {name}: {w}x{h} at ({x}, {y}) -> {}x{}",
+                screen.width, screen.height
+            );
+        } else {
+            println!(
+                "[LINUX] Region {w}x{h} at ({x}, {y}) -> {}x{} on {compositor:?} monitor {name}",
+                screen.width, screen.height
+            );
+        }
         Self {
-            compositor,
             transform,
+            pinned: output.pinned,
             output: Some(name.to_owned()),
-            output_rect: Some((offset.0, offset.1, w, h)),
-            logical_rect: Some((offset.0, offset.1, w, h)),
-            offset,
+            output_rect: Some(output.rect),
+            logical_rect: Some(rect),
+            offset: (x, y),
             dimensions: Arc::new(RwLock::new((w, h))),
             screen,
-            outputs: Vec::new(),
-            windows_offset: None,
-            windows_targets: Arc::default(),
-            #[cfg(not(windows))]
-            xcap: None,
-            #[cfg(target_os = "linux")]
-            portal: None,
-            #[cfg(target_os = "linux")]
-            x11: None,
-            hyprland_tiles: None,
             wayland_capture: Arc::new(AtomicU8::new(WAYLAND_CAPTURE_GRIM)),
+            ..Self::default_for(compositor)
         }
     }
 
@@ -1935,6 +1922,48 @@ fn grim_command() -> tokio::process::Command {
     cmd
 }
 
+#[derive(Clone, Copy)]
+struct GrimCrop {
+    output: (u32, u32),
+    rect: Rect,
+    scale: f64,
+}
+
+impl GrimCrop {
+    fn new((_, _, width, height): Rect, rect: Rect, screen: Screen) -> Self {
+        // Bound the full output even when a tiny window needs substantial upscaling.
+        let scale = (f64::from(screen.height) / f64::from(rect.3))
+            .min(5120.0 / f64::from(width))
+            .min(2880.0 / f64::from(height));
+        Self {
+            output: (width, height),
+            rect,
+            scale,
+        }
+    }
+
+    fn pixels(self, (width, height): (u32, u32)) -> Result<(u32, u32, u32, u32)> {
+        let (ow, oh) = self.output;
+        let expected = |size| (f64::from(size) * self.scale).round() as u32;
+        ensure!(
+            width.abs_diff(expected(ow)) <= 2 && height.abs_diff(expected(oh)) <= 2,
+            "Output size changed (expected {}x{}, got {width}x{height}). Reconnect to select the region again",
+            expected(ow),
+            expected(oh)
+        );
+        output_video_bounds(
+            (0, 0, ow, oh),
+            Screen {
+                width,
+                height,
+                ink: false,
+            },
+            self.rect,
+        )
+        .context("Region has no visible pixels on the captured output")
+    }
+}
+
 async fn capture_grim(
     monitor: &Monitor,
     banner: Option<ActionBanner>,
@@ -1951,19 +1980,35 @@ async fn capture_grim(
             .await;
     }
     let mut cmd = grim_command();
-    let scale = || monitor.screen.height as f64 / monitor.dimensions.read().unwrap().1 as f64;
-    if let Some((x, y, w, h)) = monitor
-        .logical_rect
-        .filter(|_| !monitor.outputs.is_empty() || monitor.crop_in_output().is_some())
+    let scale =
+        || f64::from(monitor.screen.height) / f64::from(monitor.dimensions.read().unwrap().1);
+    // Global coordinates can belong to another display after a layout change.
+    let crop = monitor
+        .output_rect
+        .zip(monitor.crop_in_output())
+        .map(|(output, rect)| GrimCrop::new(output, rect, monitor.screen));
+    if let Some(name) = &monitor.output {
+        let capture_scale = crop.map_or_else(scale, |crop| crop.scale);
+        cmd.arg("-o")
+            .arg(name)
+            .arg("-s")
+            .arg(capture_scale.to_string());
+    } else if let Some((x, y, w, h)) = monitor.logical_rect.filter(|_| !monitor.outputs.is_empty())
     {
         cmd.arg("-g")
             .arg(format!("{x},{y} {w}x{h}"))
             .arg("-s")
             .arg(scale().to_string());
-    } else if let Some(output) = &monitor.output {
-        cmd.arg("-o").arg(output).arg("-s").arg(scale().to_string());
     }
-    let bytes = output(cmd.arg("-"), GRIM_TIMEOUT).await?;
+    let bytes =
+        output(cmd.arg("-"), GRIM_TIMEOUT)
+            .await
+            .with_context(|| match &monitor.output {
+                Some(name) => {
+                    format!("Cannot capture output {name}. Check that it is connected and enabled")
+                }
+                None => "Cannot capture the Wayland desktop".into(),
+            })?;
     if stale.is_some_and(StaleCheck::is_stale) {
         return Ok(None);
     }
@@ -1971,11 +2016,12 @@ async fn capture_grim(
     let dimensions = (monitor.output.is_none() && monitor.outputs.is_empty())
         .then(|| monitor.dimensions.clone());
     let frame = tokio::task::spawn_blocking(move || {
-        convert_frame(
+        convert_frame_with_crop(
             bytes,
             ImageFormat::Jpeg,
             screen,
             dimensions,
+            crop,
             banner.as_ref(),
             encoding,
         )
@@ -2255,8 +2301,17 @@ fn capture_dimensions(data: &[u8], format: ImageFormat) -> Result<(u32, u32)> {
     Ok(source)
 }
 
-fn decode_rgb(data: &[u8], format: ImageFormat, screen: Screen) -> Result<RgbImage> {
-    let image = image::load_from_memory_with_format(data, format)?;
+fn decode_rgb(
+    data: &[u8],
+    format: ImageFormat,
+    screen: Screen,
+    crop: Option<GrimCrop>,
+) -> Result<RgbImage> {
+    let mut image = image::load_from_memory_with_format(data, format)?;
+    if let Some(crop) = crop {
+        let (x, y, w, h) = crop.pixels((image.width(), image.height()))?;
+        image = image.crop_imm(x, y, w, h);
+    }
     Ok(
         if (image.width(), image.height()) == (screen.width, screen.height) {
             image.into_rgb8()
@@ -2276,15 +2331,28 @@ pub(crate) fn convert_frame(
     banner: Option<&ActionBanner>,
     encoding: FrameEncoding,
 ) -> Result<VideoFrame> {
+    convert_frame_with_crop(data, format, screen, dimensions, None, banner, encoding)
+}
+
+fn convert_frame_with_crop(
+    data: Vec<u8>,
+    format: ImageFormat,
+    screen: Screen,
+    dimensions: Option<Dimensions>,
+    crop: Option<GrimCrop>,
+    banner: Option<&ActionBanner>,
+    encoding: FrameEncoding,
+) -> Result<VideoFrame> {
     let source = capture_dimensions(&data, format)?;
-    let frame = if banner.is_none()
+    let frame = if crop.is_none()
+        && banner.is_none()
         && format == ImageFormat::Jpeg
         && source == (screen.width, screen.height)
         && data.ends_with(&[0xff, 0xd9])
     {
         VideoFrame::jpeg(data)
     } else {
-        finish_rgb_frame(decode_rgb(&data, format, screen)?, banner, encoding)?
+        finish_rgb_frame(decode_rgb(&data, format, screen, crop)?, banner, encoding)?
     };
     if let Some(size) = dimensions {
         *size.write().unwrap() = source;
@@ -2582,6 +2650,19 @@ mod tests {
     }
 
     #[test]
+    fn small_regions_cap_capture_scale_and_use_actual_rounded_edges() -> Result<()> {
+        let screen = scale_screen(128, 72)?;
+        let crop = GrimCrop::new((0, 0, 5120, 1440), (4992, 1368, 128, 72), screen);
+        assert_eq!(crop.scale, 1.0);
+        assert_eq!(crop.pixels((5119, 1442))?, (4991, 1370, 128, 72));
+        assert!(crop.pixels((5120, 1443)).is_err());
+        let portrait = GrimCrop::new((0, 0, 1440, 5120), (0, 0, 128, 72), screen);
+        assert_eq!(portrait.scale, 0.5625);
+        assert_eq!(portrait.pixels((810, 2880))?, (0, 0, 72, 41));
+        Ok(())
+    }
+
+    #[test]
     fn monitor_coordinates_use_focused_output_scale_and_signed_offsets() -> Result<()> {
         let monitor = Monitor::hyprland(
             &json!([{"name":"other"},{"focused":true,"name":"DP-2","width":4300,"height":1800,"scale":1.25,"x":-3440,"y":-120}]),
@@ -2662,7 +2743,7 @@ mod tests {
         let output = json!({"name":"DP-1", "logical":{
             "x":-1080, "y":-120, "width":1080, "height":1920, "scale":1.5, "transform":"90"
         }});
-        let monitor = Monitor::grim_output(Monitor::niri(&output, None)?.unwrap());
+        let monitor = Monitor::niri(&output, None)?.unwrap().monitor()?;
         assert_eq!(monitor.transform, OutputTransform::Rotate90);
         assert_eq!(monitor.output.as_deref(), Some("DP-1"));
         assert_eq!(monitor.logical_rect, Some((-1080, -120, 1080, 1920)));
@@ -2677,7 +2758,7 @@ mod tests {
         let mut target = json!({"name":"DP-1", "logical":{
             "x":0, "y":0, "width":1920, "height":1080, "transform":"Normal"
         }});
-        let first = Monitor::grim_output(Monitor::niri(&target, None)?.unwrap());
+        let first = Monitor::niri(&target, None)?.unwrap().monitor()?;
         assert!(first.niri_change(&target)?.is_none());
         for invalid in [
             Value::Null,

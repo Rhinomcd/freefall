@@ -126,6 +126,7 @@ impl Mode {
 /// A region in global logical desktop coordinates, resolved when capture opens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureRegion {
+    Full,
     Left,
     Center,
     Right,
@@ -164,6 +165,7 @@ impl CaptureRegion {
 impl std::fmt::Display for CaptureRegion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Full => f.write_str("full"),
             Self::Left => f.write_str("left"),
             Self::Center => f.write_str("center"),
             Self::Right => f.write_str("right"),
@@ -221,13 +223,14 @@ impl std::str::FromStr for CaptureRegion {
             "Region must be single-line text"
         );
         let region = match raw.trim().to_ascii_lowercase().as_str() {
+            "full" => Self::Full,
             "left" => Self::Left,
             "center" => Self::Center,
             "right" => Self::Right,
             "active" => Self::Active,
             spec => rectangle(spec).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "Use left, center, right, active, 'X,Y WxH' or 'WxH+X+Y' for --region"
+                    "Use full, left, center, right, active, 'X,Y WxH' or 'WxH+X+Y' for the capture region"
                 )
             })?,
         };
@@ -546,10 +549,10 @@ pub struct Options {
     #[arg(skip)]
     pub(crate) replies:
         Option<tokio::sync::watch::Sender<crate::x11_overlay::replies::Preferences>>,
-    /// Monitors to share on X11, Hyprland, Sway, Umbriel, or Windows: `focused`, `primary`, `all`, or a monitor name/index.
+    /// Monitors to share on X11, Hyprland, Sway, Umbriel, or Windows: `focused`, `primary`, `all`, or a monitor name/index. Niri supports focused or a name/index.
     #[arg(long, value_name = "WHICH", visible_alias = "display")]
     monitors: Option<Monitors>,
-    /// Share part of one Wayland output: left, center, right, active, "X,Y WxH" or "WxH+X+Y".
+    /// Share left, center, right, active, "X,Y WxH" or "WxH+X+Y" on Wayland. Use full to clear a saved region.
     #[arg(long, value_name = "SPEC", allow_hyphen_values = true)]
     region: Option<CaptureRegion>,
     /// Read settings from TOML or JSON instead of $XDG_CONFIG_HOME/freefall/config.toml (fallback: session.json).
@@ -877,19 +880,43 @@ impl Options {
     }
 
     pub fn region(&self) -> Option<CaptureRegion> {
-        self.region.or(self.loaded_config.region)
+        let saved = self
+            .loaded_config
+            .region
+            .filter(|_| self.mode == Mode::Linux);
+        self.region
+            .or(saved)
+            .filter(|region| *region != CaptureRegion::Full)
+    }
+
+    pub(crate) fn region_source(&self) -> String {
+        if self.region.is_some() {
+            return "--region".into();
+        }
+        let name = self
+            .loaded_config_path
+            .as_deref()
+            .and_then(Path::file_name)
+            .and_then(|s| s.to_str())
+            .unwrap_or("config.toml");
+        format!("region in {name}")
     }
 
     pub(crate) fn validate_region(&self) -> Result<()> {
+        self.check_region(false)
+    }
+
+    fn check_region(&self, allow_saved_conflict: bool) -> Result<()> {
         if let Some(region) = self.region() {
             region.validate()?;
             ensure!(
-                self.monitors() != Monitors::All,
-                "--region cannot be combined with --monitors all"
-            );
-            ensure!(
                 self.mode == Mode::Linux,
                 "--region requires --mode linux on Hyprland, Sway, Niri or Umbriel"
+            );
+            ensure!(
+                allow_saved_conflict || self.monitors() != Monitors::All,
+                "{} cannot be combined with --monitors all. Pick one monitor or pass --region full",
+                self.region_source()
             );
         }
         Ok(())
@@ -1225,13 +1252,13 @@ impl Options {
             return Ok(());
         };
         let config = ConfigFile::load_from_path(&path)?;
+        self.loaded_config_path = Some(path);
         if self.demo {
             self.loaded_config.typewriter = config.typewriter;
             self.loaded_config.monitors = config.monitors;
             self.loaded_config.region = config.region;
             return Ok(());
         }
-        self.loaded_config_path = Some(path);
         self.apply_config(&config);
         Ok(())
     }
@@ -1244,7 +1271,9 @@ impl Options {
     }
 
     pub fn validate(&self) -> Result<()> {
-        self.validate_region()?;
+        // Settings can repair a saved conflict before Connect opens the backend.
+        let explicit_pair = self.region.is_some() && self.monitors == Some(Monitors::All);
+        self.check_region(self.bar && !explicit_pair)?;
         ensure!(
             !self.mode.is_remote() || !(self.task_memory || self.reset_task_memory),
             "Task memory is available for desktop and sandbox sessions only"
@@ -2753,7 +2782,7 @@ argv = ["uname", "-sm"]
         opts.set_monitors(Monitors::All);
         assert_eq!(
             opts.validate().unwrap_err().to_string(),
-            "--region cannot be combined with --monitors all"
+            "region in config.toml cannot be combined with --monitors all. Pick one monitor or pass --region full"
         );
         Ok(())
     }
@@ -2809,7 +2838,7 @@ argv = ["uname", "-sm"]
                     .contains("Hyprland, Sway, Niri or Umbriel")
             );
         }
-        let opts = Options::parse_from([
+        let mut opts = Options::parse_from([
             "freefall",
             "--mode",
             "linux",
@@ -2820,8 +2849,10 @@ argv = ["uname", "-sm"]
         ]);
         assert_eq!(
             opts.validate().unwrap_err().to_string(),
-            "--region cannot be combined with --monitors all"
+            "--region cannot be combined with --monitors all. Pick one monitor or pass --region full"
         );
+        opts.bar = true;
+        assert!(opts.validate().is_err());
     }
 
     #[test]

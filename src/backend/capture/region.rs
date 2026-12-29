@@ -53,23 +53,22 @@ fn hyprland_window(window: &Value) -> Result<Rect> {
 
 impl<'a> GrimOutput<'a> {
     pub(super) fn new(compositor: Compositor, name: &'a str, (x, y, w, h): Rect) -> Result<Self> {
+        ensure!(
+            (1..=65536).contains(&w) && (1..=65536).contains(&h),
+            "Invalid monitor size"
+        );
         Ok(Self {
             compositor,
             name,
-            offset: (x, y),
-            dimensions: (w, h),
-            screen: scale_screen(w, h)?,
+            rect: (x, y, w, h),
             transform: OutputTransform::Normal,
+            pinned: false,
         })
     }
 
-    fn rect(&self) -> Rect {
-        (
-            self.offset.0,
-            self.offset.1,
-            self.dimensions.0,
-            self.dimensions.1,
-        )
+    pub(super) fn monitor(self) -> Result<Monitor> {
+        let (_, _, w, h) = self.rect;
+        Ok(Monitor::grim_output(self, self.rect, scale_screen(w, h)?))
     }
 
     pub(super) fn select(outputs: &[Self], selector: &str) -> Result<Self> {
@@ -78,7 +77,10 @@ impl<'a> GrimOutput<'a> {
             .iter()
             .find(|o| o.name.eq_ignore_ascii_case(selector))
             .or_else(|| outputs.get(selector.parse::<usize>().ok()?.checked_sub(1)?))
-            .copied()
+            .map(|output| Self {
+                pinned: true,
+                ..*output
+            })
             .with_context(|| {
                 format!(
                     "Monitor {selector:?} not found; available monitors: {}",
@@ -130,28 +132,34 @@ impl Monitor {
         outputs: &[GrimOutput<'_>],
         monitors: &Monitors,
     ) -> Result<Self> {
+        let output = Self::select_output(list, outputs, monitors)?;
+        if matches!(monitors, Monitors::All) && outputs.len() > 1 {
+            let shown = outputs.iter().map(|o| (o.name, o.rect)).collect::<Vec<_>>();
+            return Self::layout(output.compositor, &shown, output.name);
+        }
+        output.monitor()
+    }
+
+    fn select_output<'a>(
+        list: &Value,
+        outputs: &[GrimOutput<'a>],
+        monitors: &Monitors,
+    ) -> Result<GrimOutput<'a>> {
+        if let Monitors::Select(name) = monitors {
+            return GrimOutput::select(outputs, name);
+        }
         let focused = list
             .as_array()
-            .context("Invalid outputs")?
-            .iter()
+            .into_iter()
+            .flatten()
             .find(|v| v["focused"] == true)
             .and_then(|v| v["name"].as_str());
-        let output = outputs
+        outputs
             .iter()
             .find(|o| Some(o.name) == focused)
             .or_else(|| outputs.first())
-            .context("No active output")?;
-        match monitors {
-            Monitors::Select(name) => Ok(Self::grim_output(GrimOutput::select(outputs, name)?)),
-            Monitors::All if outputs.len() > 1 => {
-                let shown = outputs
-                    .iter()
-                    .map(|o| (o.name, o.rect()))
-                    .collect::<Vec<_>>();
-                Self::layout(output.compositor, &shown, output.name)
-            }
-            _ => Ok(Self::grim_output(*output)),
-        }
+            .copied()
+            .context("No active output")
     }
 
     pub(crate) async fn detect_region(
@@ -165,28 +173,26 @@ impl Monitor {
                 compositor,
                 Compositor::Hyprland | Compositor::Sway | Compositor::Niri | Compositor::Umbriel
             ),
-            "--region requires Hyprland, Sway, Niri or Umbriel"
+            "Capture regions require Hyprland, Sway, Niri or Umbriel"
         );
         let rect = match region {
-            Left | Center | Right => {
-                let monitor = Self::detect_with(compositor, monitors).await?;
-                return monitor.slice(region);
-            }
+            Full => return Self::detect_with(compositor, monitors).await,
+            Left | Center | Right => None,
             Rect {
                 x,
                 y,
                 width,
                 height,
-            } => (x, y, width, height),
-            Active => match compositor {
+            } => Some((x, y, width, height)),
+            Active => Some(match compositor {
                 Compositor::Hyprland => hyprland_window(&serde_json::from_str(
                     &run("hyprctl", &["activewindow", "-j"]).await?,
                 )?)?,
                 Compositor::Sway => sway_window(&serde_json::from_str(
                     &run("swaymsg", &["-t", "get_tree"]).await?,
                 )?)?,
-                _ => bail!("--region active is currently supported on Hyprland and Sway"),
-            },
+                _ => bail!("Active window capture requires Hyprland or Sway"),
+            }),
         };
         let list;
         let niri;
@@ -199,11 +205,20 @@ impl Monitor {
                 list = serde_json::from_str(
                     &run("swaymsg", &["-t", "get_outputs"])
                         .await
-                        .context("--region requires swaymsg output geometry")?,
+                        .context("Capture regions require swaymsg output geometry")?,
                 )?;
                 Self::sway_outputs(&list)?
             }
             Compositor::Niri => {
+                if rect.is_none() && monitors.is_primary_or_focused() {
+                    let target = Self::focused_output().await?;
+                    if !target.is_null()
+                        && let Some(output) = Self::niri(&target, None)?
+                    {
+                        return output.slice(region);
+                    }
+                }
+                list = Value::Null;
                 niri = serde_json::from_str(&run("niri", &["msg", "-j", "outputs"]).await?)?;
                 Self::enabled_outputs(&niri)?
             }
@@ -213,7 +228,11 @@ impl Monitor {
             }
             _ => unreachable!(),
         };
-        Self::resolve_rect(&outputs, monitors, rect, region == Active)
+        if let Some(rect) = rect {
+            Self::resolve_rect(&outputs, monitors, rect, region == Active)
+        } else {
+            Self::select_output(&list, &outputs, monitors)?.slice(region)
+        }
     }
 
     fn resolve_rect(
@@ -228,12 +247,12 @@ impl Monitor {
         };
         let candidates = selected.as_ref().map_or(outputs, std::slice::from_ref);
         let (output, crop) = candidates.iter()
-            .filter_map(|o| Some((o, intersection(rect, o.rect())?)))
+            .filter_map(|o| Some((o, intersection(rect, o.rect)?)))
             .filter(|(_, crop)| active || *crop == rect)
             .max_by_key(|(_, (_, _, w, h))| u64::from(*w) * u64::from(*h))
             .with_context(|| {
                 let bounds = outputs.iter().map(|o| {
-                    let (x, y, w, h) = o.rect();
+                    let (x, y, w, h) = o.rect;
                     format!("{} {x},{y} {w}x{h}", o.name)
                 }).collect::<Vec<_>>().join("; ");
                 let (x, y, w, h) = rect;
@@ -243,13 +262,13 @@ impl Monitor {
             crop.2 >= 64 && crop.3 >= 64,
             "Visible region must be at least 64x64"
         );
-        Self::grim_output(*output).crop(crop)
+        output.crop(crop)
     }
+}
 
-    fn slice(self, region: CaptureRegion) -> Result<Self> {
-        let (x, y, w, h) = self
-            .output_rect
-            .context("--region requires output geometry (swaymsg on Sway)")?;
+impl GrimOutput<'_> {
+    fn slice(self, region: CaptureRegion) -> Result<Monitor> {
+        let (x, y, w, h) = self.rect;
         let width = ((f64::from(h) * 16.0 / 9.0).round() as u32).clamp(1, w);
         let dx = match region {
             CaptureRegion::Left => 0,
@@ -266,18 +285,17 @@ impl Monitor {
         ))
     }
 
-    fn crop(mut self, rect @ (x, y, width, height): Rect) -> Result<Self> {
-        self.screen = scale_screen(width, height)?;
-        self.offset = (x, y);
-        self.logical_rect = Some(rect);
-        *self.dimensions.write().unwrap() = (width, height);
-        println!(
-            "[LINUX] Region {width}x{height} at ({x}, {y}) -> {}x{}",
-            self.screen.width, self.screen.height
-        );
-        Ok(self)
+    fn crop(mut self, rect @ (_, _, width, height): Rect) -> Result<Monitor> {
+        self.pinned = true;
+        Ok(Monitor::grim_output(
+            self,
+            rect,
+            scale_screen(width, height)?,
+        ))
     }
+}
 
+impl Monitor {
     pub fn crop_in_output(&self) -> Option<Rect> {
         let output = self.output_rect?;
         let rect @ (x, y, w, h) = self.logical_rect?;
@@ -334,7 +352,7 @@ mod tests {
                 (CaptureRegion::Center, shift),
                 (CaptureRegion::Right, shift * 2),
             ] {
-                let m = Monitor::grim_output(output).slice(region)?;
+                let m = output.slice(region)?;
                 assert_eq!(m.output_rect, Some(rect));
                 assert_eq!(m.logical_rect, Some((x, 1080, expected, height)));
                 assert_eq!(
@@ -353,7 +371,7 @@ mod tests {
     #[test]
     fn pointer_uses_desktop_for_warps_and_output_for_virtual_motion() -> Result<()> {
         let output = GrimOutput::new(Compositor::Hyprland, "DP-1", (0, 1080, 5120, 1440))?;
-        let m = Monitor::grim_output(output).slice(CaptureRegion::Center)?;
+        let m = output.slice(CaptureRegion::Center)?;
         for (x, y, sx, sy) in [
             (0, 0, 1280, 1080),
             (1279, 0, 3838, 1080),
@@ -368,7 +386,7 @@ mod tests {
                 (sx as u32, (sy - 1080) as u32, 5120, 1440)
             );
         }
-        let full = Monitor::grim_output(output);
+        let full = output.monitor()?;
         assert_eq!(
             full.virtual_pointer_motion(Cursor { x: 5, y: 9 }),
             (5, 9, 2560, 720)
@@ -435,6 +453,10 @@ mod tests {
         assert_eq!(named.output.as_deref(), Some("main"));
         let outputs = Monitor::sway_outputs(&list)?;
         let rect = (7552, 0, 1280, 720);
+        assert_eq!(
+            outputs[0].slice(CaptureRegion::Center)?.logical_rect,
+            Some(rect)
+        );
         let cropped = Monitor::resolve_rect(&outputs, &Monitors::Focused, rect, false)?;
         assert_eq!(cropped.logical_rect, Some(rect));
         Ok(())
@@ -490,7 +512,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 err.to_string(),
-                "--region active is currently supported on Hyprland and Sway"
+                "Active window capture requires Hyprland or Sway"
             );
         }
     }

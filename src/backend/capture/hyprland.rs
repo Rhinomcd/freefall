@@ -10,9 +10,8 @@ use serde_json::Value;
 use tokio::time::Instant;
 
 use super::{
-    ActionBanner, Compositor, GRIM_TIMEOUT, GrimOutput, Monitor, OutputTransform, StaleCheck,
-    capture_dimensions, composite_multi_monitor_rgb, decode_rgb, finish_rgb_frame, grim_command,
-    output_video_bounds, scale_screen,
+    ActionBanner, Compositor, GRIM_TIMEOUT, GrimOutput, Monitor, StaleCheck, capture_dimensions,
+    composite_multi_monitor_rgb, decode_rgb, finish_rgb_frame, grim_command, output_video_bounds,
 };
 use crate::{
     cursor::Cursor,
@@ -43,15 +42,8 @@ impl Monitor {
                 single["dpmsStatus"] != false,
                 "No powered-on Hyprland monitor"
             );
-            let (name, (x, y, w, h)) = Self::hyprland_rect(single)?;
-            return Ok(Self::grim_output(GrimOutput {
-                compositor: Compositor::Hyprland,
-                name,
-                offset: (x, y),
-                dimensions: (w, h),
-                screen: scale_screen(w, h)?,
-                transform: OutputTransform::Normal,
-            }));
+            let (name, rect) = Self::hyprland_rect(single)?;
+            return GrimOutput::new(Compositor::Hyprland, name, rect)?.monitor();
         }
         let layout = enabled
             .iter()
@@ -142,7 +134,7 @@ impl Monitor {
                     |(i, bytes), tile, canvas, (x, y)| {
                         let bytes = bytes?;
                         capture_dimensions(&bytes, ImageFormat::Jpeg)?;
-                        let image = decode_rgb(&bytes, ImageFormat::Jpeg, tile)?;
+                        let image = decode_rgb(&bytes, ImageFormat::Jpeg, tile, None)?;
                         canvas.copy_from(&image, x, y)?;
                         available[i] = true;
                         Ok(())

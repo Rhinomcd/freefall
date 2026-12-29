@@ -304,6 +304,8 @@ pub async fn open_preview_renderer(opts: &Options) -> Result<(Renderer, Screen, 
             || (cfg!(target_os = "linux") && env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()))
         {
             let mut linux_opts = opts.clone();
+            // A sandbox demo borrows the desktop overlay without opting into Linux capture defaults.
+            linux_opts.loaded_config.region = opts.region();
             linux_opts.mode = Mode::Linux;
             linux_opts.demo = true;
             linux_opts.set_overlay(true);
