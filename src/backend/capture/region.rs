@@ -61,6 +61,7 @@ impl<'a> GrimOutput<'a> {
             compositor,
             name,
             rect: (x, y, w, h),
+            output_scale: 1.0,
             transform: OutputTransform::Normal,
             pinned: false,
         })
@@ -106,6 +107,7 @@ impl Monitor {
                     .filter(|s| !s.is_empty())
                     .context("Missing Sway output name")?;
                 let mut output = GrimOutput::new(Compositor::Sway, name, sway_rect(&v["rect"])?)?;
+                output.output_scale = v["scale"].as_f64().unwrap_or(1.0);
                 output.transform = match v["transform"].as_str().unwrap_or("normal") {
                     "normal" => OutputTransform::Normal,
                     "90" => OutputTransform::Rotate90,
@@ -334,16 +336,9 @@ impl Monitor {
 
 #[cfg(test)]
 mod tests {
+    use super::super::GrimCrop;
     use super::*;
     use serde_json::json;
-
-    fn grim_crop(monitor: &Monitor) -> super::super::GrimCrop {
-        super::super::GrimCrop::new(
-            monitor.output_rect.unwrap(),
-            monitor.crop_in_output().unwrap(),
-            monitor.screen,
-        )
-    }
 
     #[test]
     fn hyprland_center_crop_accepts_fractional_grim_sizes() -> Result<()> {
@@ -355,7 +350,8 @@ mod tests {
         ] {
             let list = json!([{"name":"DP-1","width":5120,"height":1440,"scale":reported}]);
             let monitor = Monitor::hyprland_outputs(&list)?[0].slice(CaptureRegion::Center)?;
-            let crop = grim_crop(&monitor);
+            let crop = GrimCrop::new(&monitor).unwrap();
+            assert_eq!(monitor.output_scale, native);
             let pixels = |physical: f64| ((physical / native).round() * crop.scale) as u32;
             let frame = (pixels(5120.0), pixels(1440.0));
             let (x, y, w, h) = crop.pixels(frame)?;
@@ -373,10 +369,12 @@ mod tests {
         let monitor = Monitor::niri(&target, None)?
             .unwrap()
             .crop((0, 0, 400, 200))?;
-        let crop = grim_crop(&monitor);
+        let crop = GrimCrop::new(&monitor).unwrap();
         let pixels = |logical: f64| (logical * crop.scale) as u32;
         let frame = (pixels(1707.0), pixels(960.0));
         assert_eq!(crop.pixels(frame)?, (0, 0, 600, 300));
+        assert!(crop.pixels((2562, 1440)).is_ok());
+        assert!(crop.pixels((2563, 1440)).is_err());
         assert!(crop.pixels((frame.1, frame.0)).is_err());
         Ok(())
     }
@@ -390,7 +388,7 @@ mod tests {
             let list = json!([{"active":true,"name":"DP-1","scale":scale,
                 "rect":{"x":0,"y":0,"width":1920,"height":1080}}]);
             let monitor = Monitor::sway_outputs(&list)?[0].crop((0, 0, 400, 200))?;
-            let crop = grim_crop(&monitor);
+            let crop = GrimCrop::new(&monitor).unwrap();
             assert_eq!(crop.scale, scale);
             assert_eq!(crop.pixels(frame)?, (0, 0, size.0, size.1));
         }

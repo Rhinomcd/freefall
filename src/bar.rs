@@ -2095,7 +2095,7 @@ impl BarState {
 
     /// Build session `Options` reflecting the bar's current toggles, transient context, and optional prompt.
     pub fn session_options(&self, prompt: Option<String>) -> Options {
-        let mut opts = self.base_opts.clone();
+        let mut opts = self.base_opts.for_bar_session();
         opts.set_mic(self.mic);
         opts.set_system_audio(self.system_audio);
         opts.set_overlay(self.overlay);
@@ -3530,7 +3530,7 @@ impl DriverPrefs {
     }
 
     fn session_options(&self, base_opts: &Options, prompt: Option<String>, mic: bool) -> Options {
-        let mut session_opts = base_opts.clone();
+        let mut session_opts = base_opts.for_bar_session();
         session_opts.set_mic(mic);
         session_opts.set_system_audio(self.system_audio && system_audio_supported(base_opts.mode));
         session_opts.set_overlay(self.overlay);

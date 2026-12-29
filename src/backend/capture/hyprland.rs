@@ -10,7 +10,7 @@ use serde_json::Value;
 use tokio::time::Instant;
 
 use super::{
-    ActionBanner, Compositor, GRIM_TIMEOUT, GrimOutput, Monitor, StaleCheck, capture_dimensions,
+    ActionBanner, Compositor, GRIM_TIMEOUT, Monitor, StaleCheck, capture_dimensions,
     composite_multi_monitor_rgb, decode_rgb, finish_rgb_frame, grim_command, output_video_bounds,
 };
 use crate::{
@@ -42,12 +42,11 @@ impl Monitor {
                 single["dpmsStatus"] != false,
                 "No powered-on Hyprland monitor"
             );
-            let (name, rect) = Self::hyprland_rect(single)?;
-            return GrimOutput::new(Compositor::Hyprland, name, rect)?.monitor();
+            return Self::hyprland_output(single)?.monitor();
         }
         let layout = enabled
             .iter()
-            .map(|v| Self::hyprland_rect(v))
+            .map(|v| Self::hyprland_output(v).map(|o| (o.name, o.rect)))
             .collect::<Result<Vec<_>>>()?;
         let mut monitor = Self::layout(Compositor::Hyprland, &layout, focused)?;
         monitor.hyprland_tiles = Some(Arc::new(Mutex::new(HyprlandTiles {
@@ -67,8 +66,8 @@ impl Monitor {
                 outputs.iter().any(|v| {
                     independent(v)
                         && v["dpmsStatus"] != false
-                        && Self::hyprland_rect(v)
-                            .is_ok_and(|(name, rect)| name == target.name && rect == target.rect)
+                        && Self::hyprland_output(v)
+                            .is_ok_and(|o| o.name == target.name && o.rect == target.rect)
                 })
             })
             .collect())

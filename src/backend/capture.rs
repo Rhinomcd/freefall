@@ -368,6 +368,7 @@ pub(super) struct GrimOutput<'a> {
     compositor: Compositor,
     name: &'a str,
     rect: Rect,
+    output_scale: f64,
     transform: OutputTransform,
     pinned: bool,
 }
@@ -581,6 +582,7 @@ pub struct Monitor {
     pub output: Option<String>,
     /// Full logical bounds of the single output backing this capture.
     pub output_rect: Option<Rect>,
+    output_scale: f64,
     pub logical_rect: Option<(i32, i32, u32, u32)>,
     pub offset: (i32, i32),
     pub dimensions: Dimensions,
@@ -608,6 +610,7 @@ impl Monitor {
             output: None,
             transform: OutputTransform::Normal,
             output_rect: None,
+            output_scale: 1.0,
             logical_rect: None,
             offset: (0, 0),
             dimensions: Arc::new(RwLock::new((1280, 720))),
@@ -639,6 +642,7 @@ impl Monitor {
             output: None,
             transform: OutputTransform::Normal,
             output_rect: None,
+            output_scale: 1.0,
             logical_rect: opened.logical_rect,
             offset,
             dimensions: Arc::new(RwLock::new(opened.dimensions)),
@@ -806,6 +810,7 @@ impl Monitor {
                 output: Some(target.device_name.clone()),
                 transform: OutputTransform::Normal,
                 output_rect: Some((x, y, w, h)),
+                output_scale: 1.0,
                 logical_rect: Some((x, y, w, h)),
                 offset: (x, y),
                 dimensions: Arc::new(RwLock::new((w, h))),
@@ -870,6 +875,7 @@ impl Monitor {
             output: None,
             transform: OutputTransform::Normal,
             output_rect: None,
+            output_scale: 1.0,
             logical_rect: Some((offset.0, offset.1, w, h)),
             offset,
             dimensions: Arc::new(RwLock::new((w, h))),
@@ -969,6 +975,7 @@ impl Monitor {
             output: None,
             transform: OutputTransform::Normal,
             output_rect: None,
+            output_scale: 1.0,
             logical_rect: None,
             offset,
             dimensions: Arc::new(RwLock::new((w, h))),
@@ -989,10 +996,18 @@ impl Monitor {
         })
     }
 
-    fn hyprland_rect(target: &Value) -> Result<(&str, Rect)> {
+    fn hyprland_output(target: &Value) -> Result<GrimOutput<'_>> {
         let name = target["name"].as_str().context("Missing monitor name")?;
-        let scale = target["scale"].as_f64().unwrap_or(1.0);
+        let mut scale = target["scale"].as_f64().unwrap_or(1.0);
         ensure!(scale.is_finite() && scale > 0.0, "Invalid monitor scale");
+        // Hyprland through 0.56 prints only two decimals for Wayland's 1/120 scale steps.
+        let hundredths = scale * 100.0;
+        if (hundredths - hundredths.round()).abs() < 1e-6 {
+            let snapped = (scale * 120.0).round() / 120.0;
+            if snapped > 0.0 && ((snapped * 100.0).round() - hundredths.round()).abs() < 1e-6 {
+                scale = snapped;
+            }
+        }
         let dimension = |key: &str| -> Result<u32> {
             let d = (target[key].as_f64().context("Missing output size")? / scale).round() as u32;
             ensure!((1..=65536).contains(&d), "Invalid monitor size");
@@ -1005,7 +1020,10 @@ impl Monitor {
         let coordinate = |key: &str| -> Result<i32> {
             i32::try_from(target[key].as_i64().unwrap_or(0)).context("Invalid monitor position")
         };
-        Ok((name, (coordinate("x")?, coordinate("y")?, w, h)))
+        let rect = (coordinate("x")?, coordinate("y")?, w, h);
+        let mut output = GrimOutput::new(Compositor::Hyprland, name, rect)?;
+        output.output_scale = scale;
+        Ok(output)
     }
 
     fn hyprland_outputs(list: &Value) -> Result<Vec<GrimOutput<'_>>> {
@@ -1013,10 +1031,7 @@ impl Monitor {
             .context("No Hyprland outputs")?
             .iter()
             .filter(|v| v["disabled"] != true)
-            .map(|v| {
-                let (name, rect) = Self::hyprland_rect(v)?;
-                GrimOutput::new(Compositor::Hyprland, name, rect)
-            })
+            .map(Self::hyprland_output)
             .collect()
     }
 
@@ -1028,19 +1043,17 @@ impl Monitor {
             .find(|v| v["focused"] == true)
             .or_else(|| active.next())
             .context("No Hyprland monitor")?;
-        let (name, rect) = Self::hyprland_rect(target)?;
+        let output = Self::hyprland_output(target)?;
         match monitors {
-            Monitors::Focused | Monitors::Primary => {
-                GrimOutput::new(Compositor::Hyprland, name, rect)?.monitor()
-            }
-            Monitors::All => Self::hyprland_all(outputs, name),
+            Monitors::Focused | Monitors::Primary => output.monitor(),
+            Monitors::All => Self::hyprland_all(outputs, output.name),
             Monitors::Select(selector) => {
                 GrimOutput::select(&Self::hyprland_outputs(list)?, selector)?.monitor()
             }
         }
     }
 
-    fn umbriel_rect(target: &Value) -> Result<Option<(&str, Rect)>> {
+    fn umbriel_output(target: &Value) -> Result<Option<GrimOutput<'_>>> {
         if target["enabled"] == false {
             return Ok(None);
         }
@@ -1082,18 +1095,16 @@ impl Monitor {
             .map(|v| i32::try_from(v).context("Invalid Umbriel monitor position"))
             .transpose()?
             .unwrap_or(0);
-        Ok(Some((name, (x, y, w, h))))
+        let mut output = GrimOutput::new(Compositor::Umbriel, name, (x, y, w, h))?;
+        output.output_scale = target["scale"].as_f64().unwrap_or(1.0);
+        Ok(Some(output))
     }
 
     fn umbriel_outputs(list: &Value) -> Result<Vec<GrimOutput<'_>>> {
         list.as_array()
             .context("No Umbriel outputs")?
             .iter()
-            .filter_map(|v| Self::umbriel_rect(v).transpose())
-            .map(|parsed| {
-                let (name, rect) = parsed?;
-                GrimOutput::new(Compositor::Umbriel, name, rect)
-            })
+            .filter_map(|v| Self::umbriel_output(v).transpose())
             .collect()
     }
 
@@ -1306,6 +1317,7 @@ impl Monitor {
             y: i32,
             width: u32,
             height: u32,
+            scale: Option<f64>,
             transform: OutputTransform,
         }
         let name = target["name"]
@@ -1329,6 +1341,7 @@ impl Monitor {
             name,
             (logical.x, logical.y, logical.width, logical.height),
         )?;
+        output.output_scale = logical.scale.unwrap_or(1.0);
         output.transform = logical.transform;
         Ok(Some(output))
     }
@@ -1356,6 +1369,7 @@ impl Monitor {
             pinned: output.pinned,
             output: Some(name.to_owned()),
             output_rect: Some(output.rect),
+            output_scale: output.output_scale,
             logical_rect: Some(rect),
             offset: (x, y),
             dimensions: Arc::new(RwLock::new((w, h))),
@@ -1930,23 +1944,27 @@ struct GrimCrop {
 }
 
 impl GrimCrop {
-    fn new((_, _, width, height): Rect, rect: Rect, screen: Screen) -> Self {
-        // Bound the full output even when a tiny window needs substantial upscaling.
-        let scale = (f64::from(screen.height) / f64::from(rect.3))
+    fn new(monitor: &Monitor) -> Option<Self> {
+        let (_, _, width, height) = monitor.output_rect?;
+        let rect = monitor.crop_in_output()?;
+        let scale = (f64::from(monitor.screen.height) / f64::from(rect.3))
+            .min(monitor.output_scale.max(1.0))
             .min(5120.0 / f64::from(width))
             .min(2880.0 / f64::from(height));
-        Self {
+        Some(Self {
             output: (width, height),
             rect,
             scale,
-        }
+        })
     }
 
     fn pixels(self, (width, height): (u32, u32)) -> Result<(u32, u32, u32, u32)> {
         let (ow, oh) = self.output;
         let expected = |size| (f64::from(size) * self.scale).round() as u32;
+        // Niri IPC and xdg-output can differ by one logical pixel before grim rounds.
+        let tol = (self.scale.ceil() as u32).saturating_add(1).max(2);
         ensure!(
-            width.abs_diff(expected(ow)) <= 2 && height.abs_diff(expected(oh)) <= 2,
+            width.abs_diff(expected(ow)) <= tol && height.abs_diff(expected(oh)) <= tol,
             "Output size changed (expected {}x{}, got {width}x{height}). Reconnect to select the region again",
             expected(ow),
             expected(oh)
@@ -1983,10 +2001,7 @@ async fn capture_grim(
     let scale =
         || f64::from(monitor.screen.height) / f64::from(monitor.dimensions.read().unwrap().1);
     // Global coordinates can belong to another display after a layout change.
-    let crop = monitor
-        .output_rect
-        .zip(monitor.crop_in_output())
-        .map(|(output, rect)| GrimCrop::new(output, rect, monitor.screen));
+    let crop = GrimCrop::new(monitor);
     if let Some(name) = &monitor.output {
         let capture_scale = crop.map_or_else(scale, |crop| crop.scale);
         cmd.arg("-o")
@@ -2652,11 +2667,15 @@ mod tests {
     #[test]
     fn small_regions_cap_capture_scale_and_use_actual_rounded_edges() -> Result<()> {
         let screen = scale_screen(128, 72)?;
-        let crop = GrimCrop::new((0, 0, 5120, 1440), (4992, 1368, 128, 72), screen);
+        let output = GrimOutput::new(Compositor::Sway, "DP-1", (0, 0, 5120, 1440))?;
+        let monitor = Monitor::grim_output(output, (4992, 1368, 128, 72), screen);
+        let crop = GrimCrop::new(&monitor).unwrap();
         assert_eq!(crop.scale, 1.0);
         assert_eq!(crop.pixels((5119, 1442))?, (4991, 1370, 128, 72));
         assert!(crop.pixels((5120, 1443)).is_err());
-        let portrait = GrimCrop::new((0, 0, 1440, 5120), (0, 0, 128, 72), screen);
+        let output = GrimOutput::new(Compositor::Sway, "DP-1", (0, 0, 1440, 5120))?;
+        let monitor = Monitor::grim_output(output, (0, 0, 128, 72), screen);
+        let portrait = GrimCrop::new(&monitor).unwrap();
         assert_eq!(portrait.scale, 0.5625);
         assert_eq!(portrait.pixels((810, 2880))?, (0, 0, 72, 41));
         Ok(())
@@ -3141,12 +3160,14 @@ mod tests {
                 "focused": true,
                 "position": {"x": 1920, "y": 0},
                 "logical_size": {"width": 2560, "height": 1440},
+                "scale": 1.25,
                 "transform": "90"
             }
         ]);
 
         let focused = Monitor::umbriel(&outputs, &Monitors::Focused)?;
         assert_eq!(focused.compositor, Compositor::Umbriel);
+        assert_eq!(focused.output_scale, 1.25);
         assert_eq!(focused.output.as_deref(), Some("DP-2"));
         assert_eq!(focused.offset, (1920, 0));
         assert_eq!(*focused.dimensions.read().unwrap(), (2560, 1440));

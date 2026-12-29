@@ -879,6 +879,14 @@ impl Options {
         }
     }
 
+    pub(crate) fn for_bar_session(&self) -> Self {
+        let mut opts = self.clone();
+        if opts.mode != Mode::Linux {
+            opts.region = None;
+        }
+        opts
+    }
+
     pub fn region(&self) -> Option<CaptureRegion> {
         let saved = self
             .loaded_config
