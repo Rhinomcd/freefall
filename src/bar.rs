@@ -10848,6 +10848,31 @@ mod tests {
         assert!(!session.browser_mic());
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cli_region_follows_linux_when_switching_bar_targets() -> Result<()> {
+        let opts =
+            Options::parse_from(["freefall", "--mode", "linux", "--bar", "--region", "center"]);
+        opts.validate()?;
+        let mut state = BarState::new(opts);
+        let prefs = DriverPrefs::from_options(&state.base_opts);
+        for mode in [Mode::Ios, Mode::Webos, Mode::Linux] {
+            assert_eq!(state.select_mode(mode), Some(BarAction::SetMode(mode)));
+            for session in [
+                state.session_options(None),
+                prefs.session_options(&state.base_opts, None, false),
+            ] {
+                assert_eq!(session.mode, mode);
+                session.validate_region()?;
+                assert_eq!(
+                    session.region(),
+                    (mode == Mode::Linux).then_some(crate::options::CaptureRegion::Center)
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn saved_all_monitors_with_region_allows_bar_relaunch_but_blocks_connect() -> Result<()> {
         let dir = tempfile::tempdir()?;

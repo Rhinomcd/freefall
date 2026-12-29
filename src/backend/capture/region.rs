@@ -337,6 +337,66 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn grim_crop(monitor: &Monitor) -> super::super::GrimCrop {
+        super::super::GrimCrop::new(
+            monitor.output_rect.unwrap(),
+            monitor.crop_in_output().unwrap(),
+            monitor.screen,
+        )
+    }
+
+    #[test]
+    fn hyprland_center_crop_accepts_fractional_grim_sizes() -> Result<()> {
+        for (reported, native) in [
+            (1.33, 160.0 / 120.0),
+            (1.07, 128.0 / 120.0),
+            (1.67, 200.0 / 120.0),
+            (1.33333337, 1.33333337),
+        ] {
+            let list = json!([{"name":"DP-1","width":5120,"height":1440,"scale":reported}]);
+            let monitor = Monitor::hyprland_outputs(&list)?[0].slice(CaptureRegion::Center)?;
+            let crop = grim_crop(&monitor);
+            let pixels = |physical: f64| ((physical / native).round() * crop.scale) as u32;
+            let frame = (pixels(5120.0), pixels(1440.0));
+            let (x, y, w, h) = crop.pixels(frame)?;
+            assert!(x.abs_diff(640) <= 1 && w.abs_diff(1280) <= 1);
+            assert_eq!((y, h), (0, frame.1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn niri_crop_accepts_one_logical_pixel_of_fractional_rounding() -> Result<()> {
+        let target = json!({"name":"DP-1","logical":{
+            "x":0,"y":0,"width":1706,"height":960,"scale":1.5,"transform":"Normal"
+        }});
+        let monitor = Monitor::niri(&target, None)?
+            .unwrap()
+            .crop((0, 0, 400, 200))?;
+        let crop = grim_crop(&monitor);
+        let pixels = |logical: f64| (logical * crop.scale) as u32;
+        let frame = (pixels(1707.0), pixels(960.0));
+        assert_eq!(crop.pixels(frame)?, (0, 0, 600, 300));
+        assert!(crop.pixels((frame.1, frame.0)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn small_crops_stop_at_the_native_output_scale() -> Result<()> {
+        for (scale, frame, size) in [
+            (1.0, (1920, 1080), (400, 200)),
+            (1.5, (2880, 1620), (600, 300)),
+        ] {
+            let list = json!([{"active":true,"name":"DP-1","scale":scale,
+                "rect":{"x":0,"y":0,"width":1920,"height":1080}}]);
+            let monitor = Monitor::sway_outputs(&list)?[0].crop((0, 0, 400, 200))?;
+            let crop = grim_crop(&monitor);
+            assert_eq!(crop.scale, scale);
+            assert_eq!(crop.pixels(frame)?, (0, 0, size.0, size.1));
+        }
+        Ok(())
+    }
+
     #[test]
     fn slices_use_logical_width_and_preserve_non_ultrawide_outputs() -> Result<()> {
         for (width, height, expected, shift) in [
