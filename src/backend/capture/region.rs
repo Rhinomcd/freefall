@@ -1,0 +1,481 @@
+use super::{
+    Compositor, Cursor, GrimOutput, Monitor, Monitors, OutputTransform, Rect, run, scale_screen,
+};
+use crate::options::CaptureRegion;
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use serde_json::Value;
+
+fn intersection((x, y, w, h): Rect, (ox, oy, ow, oh): Rect) -> Option<Rect> {
+    let left = x.max(ox);
+    let top = y.max(oy);
+    let right = (i64::from(x) + i64::from(w)).min(i64::from(ox) + i64::from(ow));
+    let bottom = (i64::from(y) + i64::from(h)).min(i64::from(oy) + i64::from(oh));
+    let width = u32::try_from(right - i64::from(left)).ok()?;
+    let height = u32::try_from(bottom - i64::from(top)).ok()?;
+    (width > 0 && height > 0).then_some((left, top, width, height))
+}
+
+fn sway_rect(value: &Value) -> Result<Rect> {
+    #[derive(Deserialize)]
+    struct Geometry {
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    }
+    let r = Geometry::deserialize(value).context("Invalid Sway rectangle")?;
+    Ok((r.x, r.y, r.width, r.height))
+}
+
+fn sway_window(tree: &Value) -> Result<Rect> {
+    fn focused(node: &Value) -> Option<&Value> {
+        if node["focused"] == true
+            && !matches!(node["type"].as_str(), Some("workspace" | "root" | "output"))
+        {
+            return Some(node);
+        }
+        ["nodes", "floating_nodes"]
+            .into_iter()
+            .filter_map(|key| node[key].as_array())
+            .flatten()
+            .find_map(focused)
+    }
+    sway_rect(&focused(tree).context("No focused Sway window")?["rect"])
+}
+
+fn hyprland_window(window: &Value) -> Result<Rect> {
+    let [x, y] = <[i32; 2]>::deserialize(&window["at"]).context("No active Hyprland window")?;
+    let [w, h] =
+        <[u32; 2]>::deserialize(&window["size"]).context("Invalid Hyprland window size")?;
+    Ok((x, y, w, h))
+}
+
+impl<'a> GrimOutput<'a> {
+    pub(super) fn new(compositor: Compositor, name: &'a str, (x, y, w, h): Rect) -> Result<Self> {
+        Ok(Self {
+            compositor,
+            name,
+            offset: (x, y),
+            dimensions: (w, h),
+            screen: scale_screen(w, h)?,
+            transform: OutputTransform::Normal,
+        })
+    }
+
+    fn rect(&self) -> Rect {
+        (
+            self.offset.0,
+            self.offset.1,
+            self.dimensions.0,
+            self.dimensions.1,
+        )
+    }
+
+    pub(super) fn select(outputs: &[Self], selector: &str) -> Result<Self> {
+        let selector = selector.trim();
+        outputs
+            .iter()
+            .find(|o| o.name.eq_ignore_ascii_case(selector))
+            .or_else(|| outputs.get(selector.parse::<usize>().ok()?.checked_sub(1)?))
+            .copied()
+            .with_context(|| {
+                format!(
+                    "Monitor {selector:?} not found; available monitors: {}",
+                    outputs
+                        .iter()
+                        .map(|o| o.name)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
+    }
+}
+
+impl Monitor {
+    fn sway_outputs(list: &Value) -> Result<Vec<GrimOutput<'_>>> {
+        list.as_array()
+            .context("Invalid Sway outputs")?
+            .iter()
+            .filter(|v| v["active"] == true)
+            .map(|v| {
+                let name = v["name"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .context("Missing Sway output name")?;
+                let mut output = GrimOutput::new(Compositor::Sway, name, sway_rect(&v["rect"])?)?;
+                output.transform = match v["transform"].as_str().unwrap_or("normal") {
+                    "normal" => OutputTransform::Normal,
+                    "90" => OutputTransform::Rotate90,
+                    "180" => OutputTransform::Rotate180,
+                    "270" => OutputTransform::Rotate270,
+                    "flipped" => OutputTransform::Flipped,
+                    "flipped-90" => OutputTransform::Flipped90,
+                    "flipped-180" => OutputTransform::Flipped180,
+                    "flipped-270" => OutputTransform::Flipped270,
+                    other => bail!("Invalid Sway transform {other:?}"),
+                };
+                Ok(output)
+            })
+            .collect()
+    }
+
+    pub(super) fn sway(list: &Value, monitors: &Monitors) -> Result<Self> {
+        let outputs = Self::sway_outputs(list)?;
+        Self::choose_output(list, &outputs, monitors)
+    }
+
+    pub(super) fn choose_output(
+        list: &Value,
+        outputs: &[GrimOutput<'_>],
+        monitors: &Monitors,
+    ) -> Result<Self> {
+        let focused = list
+            .as_array()
+            .context("Invalid outputs")?
+            .iter()
+            .find(|v| v["focused"] == true)
+            .and_then(|v| v["name"].as_str());
+        let output = outputs
+            .iter()
+            .find(|o| Some(o.name) == focused)
+            .or_else(|| outputs.first())
+            .context("No active output")?;
+        match monitors {
+            Monitors::Select(name) => Ok(Self::grim_output(GrimOutput::select(outputs, name)?)),
+            Monitors::All if outputs.len() > 1 => {
+                let shown = outputs
+                    .iter()
+                    .map(|o| (o.name, o.rect()))
+                    .collect::<Vec<_>>();
+                Self::layout(output.compositor, &shown, output.name)
+            }
+            _ => Ok(Self::grim_output(*output)),
+        }
+    }
+
+    pub(crate) async fn detect_region(
+        compositor: Compositor,
+        monitors: &Monitors,
+        region: CaptureRegion,
+    ) -> Result<Self> {
+        use CaptureRegion::*;
+        ensure!(
+            matches!(
+                compositor,
+                Compositor::Hyprland | Compositor::Sway | Compositor::Niri | Compositor::Umbriel
+            ),
+            "--region requires Hyprland, Sway, Niri or Umbriel"
+        );
+        let rect = match region {
+            Left | Center | Right => {
+                let monitor = Self::detect_with(compositor, monitors).await?;
+                return monitor.slice(region);
+            }
+            Rect {
+                x,
+                y,
+                width,
+                height,
+            } => (x, y, width, height),
+            Active => match compositor {
+                Compositor::Hyprland => hyprland_window(&serde_json::from_str(
+                    &run("hyprctl", &["activewindow", "-j"]).await?,
+                )?)?,
+                Compositor::Sway => sway_window(&serde_json::from_str(
+                    &run("swaymsg", &["-t", "get_tree"]).await?,
+                )?)?,
+                _ => bail!("--region active is currently supported on Hyprland and Sway"),
+            },
+        };
+        let list;
+        let niri;
+        let outputs = match compositor {
+            Compositor::Hyprland => {
+                list = serde_json::from_str(&run("hyprctl", &["monitors", "-j"]).await?)?;
+                Self::hyprland_outputs(&list)?
+            }
+            Compositor::Sway => {
+                list = serde_json::from_str(
+                    &run("swaymsg", &["-t", "get_outputs"])
+                        .await
+                        .context("--region requires swaymsg output geometry")?,
+                )?;
+                Self::sway_outputs(&list)?
+            }
+            Compositor::Niri => {
+                niri = serde_json::from_str(&run("niri", &["msg", "-j", "outputs"]).await?)?;
+                Self::enabled_outputs(&niri)?
+            }
+            Compositor::Umbriel => {
+                list = serde_json::from_str(&run("umbriel", &["outputs", "--json"]).await?)?;
+                Self::umbriel_outputs(&list)?
+            }
+            _ => unreachable!(),
+        };
+        Self::resolve_rect(&outputs, monitors, rect, region == Active)
+    }
+
+    fn resolve_rect(
+        outputs: &[GrimOutput<'_>],
+        monitors: &Monitors,
+        rect: Rect,
+        active: bool,
+    ) -> Result<Self> {
+        let selected = match monitors {
+            Monitors::Select(name) => Some(GrimOutput::select(outputs, name)?),
+            _ => None,
+        };
+        let candidates = selected.as_ref().map_or(outputs, std::slice::from_ref);
+        let (output, crop) = candidates.iter()
+            .filter_map(|o| Some((o, intersection(rect, o.rect())?)))
+            .filter(|(_, crop)| active || *crop == rect)
+            .max_by_key(|(_, (_, _, w, h))| u64::from(*w) * u64::from(*h))
+            .with_context(|| {
+                let bounds = outputs.iter().map(|o| {
+                    let (x, y, w, h) = o.rect();
+                    format!("{} {x},{y} {w}x{h}", o.name)
+                }).collect::<Vec<_>>().join("; ");
+                let (x, y, w, h) = rect;
+                format!("Cannot share region {x},{y} {w}x{h} on a single output (--monitors {monitors}); available outputs: {bounds}")
+            })?;
+        ensure!(
+            crop.2 >= 64 && crop.3 >= 64,
+            "Visible region must be at least 64x64"
+        );
+        Self::grim_output(*output).crop(crop)
+    }
+
+    fn slice(self, region: CaptureRegion) -> Result<Self> {
+        let (x, y, w, h) = self
+            .output_rect
+            .context("--region requires output geometry (swaymsg on Sway)")?;
+        let width = ((f64::from(h) * 16.0 / 9.0).round() as u32).clamp(1, w);
+        let dx = match region {
+            CaptureRegion::Left => 0,
+            CaptureRegion::Center => (w - width) / 2,
+            CaptureRegion::Right => w - width,
+            _ => unreachable!(),
+        };
+        self.crop((
+            x.checked_add_unsigned(dx)
+                .context("Invalid region origin")?,
+            y,
+            width,
+            h,
+        ))
+    }
+
+    fn crop(mut self, rect @ (x, y, width, height): Rect) -> Result<Self> {
+        self.screen = scale_screen(width, height)?;
+        self.offset = (x, y);
+        self.logical_rect = Some(rect);
+        *self.dimensions.write().unwrap() = (width, height);
+        println!(
+            "[LINUX] Region {width}x{height} at ({x}, {y}) -> {}x{}",
+            self.screen.width, self.screen.height
+        );
+        Ok(self)
+    }
+
+    pub fn crop_in_output(&self) -> Option<Rect> {
+        let output = self.output_rect?;
+        let rect @ (x, y, w, h) = self.logical_rect?;
+        if rect == output || intersection(output, rect)? != rect {
+            return None;
+        }
+        Some((x.checked_sub(output.0)?, y.checked_sub(output.1)?, w, h))
+    }
+
+    pub(crate) fn virtual_pointer_transform(&self) -> OutputTransform {
+        // wlroots quarter turns run opposite to Smithay's inverse_transform convention.
+        use OutputTransform::*;
+        match (self.compositor, self.transform) {
+            (Compositor::Sway, Rotate90) => Rotate270,
+            (Compositor::Sway, Rotate270) => Rotate90,
+            (Compositor::Sway, Flipped90) => Flipped270,
+            (Compositor::Sway, Flipped270) => Flipped90,
+            _ => self.transform,
+        }
+    }
+
+    pub fn virtual_pointer_motion(&self, cursor: Cursor) -> (u32, u32, u32, u32) {
+        if let Some((ox, oy, ow, oh)) = self.output_rect
+            && self.crop_in_output().is_some()
+        {
+            let (x, y) = self.position(cursor);
+            let local = |v: i32, origin: i32, size: u32| {
+                v.saturating_sub(origin).clamp(0, size as i32 - 1) as u32
+            };
+            (local(x, ox, ow), local(y, oy, oh), ow, oh)
+        } else {
+            (cursor.x, cursor.y, self.screen.width, self.screen.height)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn slices_use_logical_width_and_preserve_non_ultrawide_outputs() -> Result<()> {
+        for (width, height, expected, shift) in [
+            (5120, 1440, 2560, 1280),
+            (3440, 1440, 2560, 440),
+            (1920, 1080, 1920, 0),
+            (1080, 1920, 1080, 0),
+        ] {
+            let rect = (0, 1080, width, height);
+            let output = GrimOutput::new(Compositor::Hyprland, "DP-1", rect)?;
+            for (region, x) in [
+                (CaptureRegion::Left, 0),
+                (CaptureRegion::Center, shift),
+                (CaptureRegion::Right, shift * 2),
+            ] {
+                let m = Monitor::grim_output(output).slice(region)?;
+                assert_eq!(m.output_rect, Some(rect));
+                assert_eq!(m.logical_rect, Some((x, 1080, expected, height)));
+                assert_eq!(
+                    m.crop_in_output(),
+                    (width != expected).then_some((x, 0, expected, height))
+                );
+                assert_eq!(*m.dimensions.read().unwrap(), (expected, height));
+                if shift != 0 {
+                    assert_eq!((m.screen.width, m.screen.height), (1280, 720));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pointer_uses_desktop_for_warps_and_output_for_virtual_motion() -> Result<()> {
+        let output = GrimOutput::new(Compositor::Hyprland, "DP-1", (0, 1080, 5120, 1440))?;
+        let m = Monitor::grim_output(output).slice(CaptureRegion::Center)?;
+        for (x, y, sx, sy) in [
+            (0, 0, 1280, 1080),
+            (1279, 0, 3838, 1080),
+            (640, 360, 2560, 1800),
+            (0, 719, 1280, 2518),
+            (1279, 719, 3838, 2518),
+        ] {
+            let c = Cursor { x, y };
+            assert_eq!(m.position(c), (sx, sy));
+            assert_eq!(
+                m.virtual_pointer_motion(c),
+                (sx as u32, (sy - 1080) as u32, 5120, 1440)
+            );
+        }
+        let full = Monitor::grim_output(output);
+        assert_eq!(
+            full.virtual_pointer_motion(Cursor { x: 5, y: 9 }),
+            (5, 9, 2560, 720)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sway_selects_active_outputs_and_crops_in_rotated_logical_space() -> Result<()> {
+        let list = json!([
+            {"active":false,"name":"off"},
+            {"active":true,"name":"vertical","transform":"90","rect":{"x":-1080,"y":-100,"width":1080,"height":1920}},
+            {"active":true,"name":"wide","focused":true,"rect":{"x":0,"y":0,"width":5120,"height":1440}}
+        ]);
+        assert_eq!(
+            Monitor::sway(&list, &Monitors::Focused)?.output.as_deref(),
+            Some("wide")
+        );
+        assert_eq!(Monitor::sway(&list, &Monitors::All)?.output_rect, None);
+        let outputs = Monitor::sway_outputs(&list)?;
+        let rect = (-900, 500, 720, 720);
+        for selection in [
+            Monitors::Primary,
+            Monitors::Focused,
+            Monitors::Select("1".into()),
+        ] {
+            let m = Monitor::resolve_rect(&outputs, &selection, rect, false)?;
+            assert_eq!(m.output.as_deref(), Some("vertical"));
+            assert_eq!(m.transform, OutputTransform::Rotate90);
+            assert_eq!(m.virtual_pointer_transform(), OutputTransform::Rotate270);
+            assert_eq!(m.crop_in_output(), Some((180, 600, 720, 720)));
+            for n in [0, 360, 719] {
+                let c = Cursor { x: n, y: n };
+                assert_eq!(m.position(c), (-900 + n as i32, 500 + n as i32));
+                assert_eq!(m.virtual_pointer_motion(c), (180 + n, 600 + n, 1080, 1920));
+            }
+        }
+        assert!(
+            Monitor::resolve_rect(&outputs, &Monitors::Select("wide".into()), rect, false).is_err()
+        );
+        for x in [-50, 5200, i32::MAX - 100] {
+            let error =
+                Monitor::resolve_rect(&outputs, &Monitors::Focused, (x, 0, 100, 100), false)
+                    .err()
+                    .unwrap()
+                    .to_string();
+            assert!(
+                error.contains(&format!("{x},0 100x100"))
+                    && error.contains("vertical -1080,-100 1080x1920")
+                    && error.contains("wide 0,0 5120x1440")
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn active_windows_clip_to_largest_intersection_or_selected_output() -> Result<()> {
+        let outputs = [
+            GrimOutput::new(Compositor::Hyprland, "A", (-1920, 0, 1920, 1080))?,
+            GrimOutput::new(Compositor::Hyprland, "B", (0, 0, 1920, 1080))?,
+        ];
+        let hypr = hyprland_window(&json!({"at":[-200,-10],"size":[900,500]}))?;
+        let sway = sway_window(
+            &json!({"nodes":[{"floating_nodes":[{"focused":true,"rect":{"x":-200,"y":-10,"width":900,"height":500}}]}]}),
+        )?;
+        assert_eq!(hypr, sway);
+        for (selection, rect) in [
+            (Monitors::Focused, (0, 0, 700, 490)),
+            (Monitors::Select("A".into()), (-200, 0, 200, 490)),
+        ] {
+            assert_eq!(
+                Monitor::resolve_rect(&outputs, &selection, hypr, true)?.logical_rect,
+                Some(rect)
+            );
+        }
+        assert!(
+            Monitor::resolve_rect(&outputs, &Monitors::Focused, (1900, 0, 500, 500), true).is_err()
+        );
+        assert!(hyprland_window(&json!({})).is_err());
+        assert!(sway_window(&json!({"focused":true,"type":"workspace"})).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unsupported_compositors_fail_before_capture() {
+        for compositor in [
+            Compositor::None,
+            Compositor::X11,
+            Compositor::GnomeWayland,
+            Compositor::KdeWayland,
+            Compositor::GenericWayland,
+        ] {
+            let err = Monitor::detect_region(compositor, &Monitors::Focused, CaptureRegion::Center)
+                .await
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains("Hyprland, Sway, Niri or Umbriel"));
+        }
+        for compositor in [Compositor::Niri, Compositor::Umbriel] {
+            let err = Monitor::detect_region(compositor, &Monitors::Focused, CaptureRegion::Active)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(
+                err.to_string(),
+                "--region active is currently supported on Hyprland and Sway"
+            );
+        }
+    }
+}

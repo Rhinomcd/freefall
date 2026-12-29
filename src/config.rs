@@ -14,7 +14,7 @@ use tempfile::NamedTempFile;
 use crate::{
     actions::Actions,
     audio_devices::validate_device_name,
-    options::{BarTheme, IosView, Monitors, PortalInputMode, WakeConfig},
+    options::{BarTheme, CaptureRegion, IosView, Monitors, PortalInputMode, WakeConfig},
 };
 
 pub const CONFIG_TOML_NAME: &str = "config.toml";
@@ -276,6 +276,8 @@ pub struct ConfigFile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub monitors: Option<Monitors>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<CaptureRegion>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub auto_connect: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub play_audio: Option<bool>,
@@ -378,6 +380,9 @@ impl ConfigFile {
         }
         if let Some(monitors) = &self.monitors {
             monitors.validate()?;
+        }
+        if let Some(region) = self.region {
+            region.validate()?;
         }
         if let Some(device) = &self.mic_device {
             validate_device_name(device)?;
@@ -707,7 +712,8 @@ mod tests {
             windows_input_grace_ms: Some(2500),
             hyprland_bindings: Some(false),
             portal_input: Some(PortalInputMode::Dbus),
-            monitors: Some(Monitors::All),
+            monitors: Some(Monitors::Focused),
+            region: Some(CaptureRegion::Center),
             auto_connect: Some(true),
             play_audio: Some(true),
             speaker_device: Some("alsa_output.pci-0000_00_1f.3.analog-stereo".into()),
@@ -770,7 +776,8 @@ mod tests {
             raw_toml.contains("speaker_device = \"alsa_output.pci-0000_00_1f.3.analog-stereo\"")
         );
         assert!(raw_toml.contains("portal_input = \"dbus\""));
-        assert!(raw_toml.contains("monitors = \"all\""));
+        assert!(raw_toml.contains("monitors = \"focused\""));
+        assert!(raw_toml.contains("region = \"center\""));
         assert!(raw_toml.contains("threshold = 0.35"));
         assert!(raw_toml.contains("[actions.\"workspace 10\"]"));
         assert!(raw_toml.contains("rtc_http_proxy = \"127.0.0.1:8080\""));

@@ -1083,6 +1083,7 @@ impl SettingsEditor {
                 self.windows_input_grace_ms,
                 0,
             ),
+            region: base.region,
             monitors: merge_setting(
                 base.monitors.clone(),
                 self.monitors.clone(),
@@ -7927,7 +7928,7 @@ impl BarApp {
         } else if !is_windows_mode {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Hyprland/Umbriel monitors")
+                    RichText::new("Hyprland/Sway/Umbriel monitors")
                         .size(12.0)
                         .color(p.muted),
                 );
@@ -11343,6 +11344,7 @@ mod tests {
         ]);
         opts.apply_config(&ConfigFile {
             bar_corner_radius: Some(0),
+            region: Some(crate::options::CaptureRegion::Center),
             mic: Some(false),
             ..Default::default()
         });
@@ -11403,6 +11405,10 @@ mod tests {
         reloaded_opts.load_session_config()?;
         assert_eq!(reloaded_opts.bar_theme(), BarTheme::Dark);
         assert_eq!(reloaded_opts.bar_corner_radius(), 0);
+        assert_eq!(
+            reloaded_opts.region(),
+            Some(crate::options::CaptureRegion::Center)
+        );
         assert_eq!(reloaded_opts.portal_input(), PortalInputMode::Dbus);
         assert_eq!(reloaded_opts.reasoning_effort(), "medium");
         assert!((reloaded_opts.fps() - 15.0).abs() < 1e-6);

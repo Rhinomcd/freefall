@@ -31,6 +31,7 @@ use crate::{
 };
 
 mod hyprland;
+mod region;
 use hyprland::HyprlandTiles;
 
 pub type Dimensions = Arc<RwLock<(u32, u32)>>;
@@ -362,6 +363,7 @@ pub enum OutputTransform {
     Flipped270,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct GrimOutput<'a> {
     compositor: Compositor,
     name: &'a str,
@@ -577,6 +579,8 @@ pub struct Monitor {
     pub transform: OutputTransform,
     pub compositor: Compositor,
     pub output: Option<String>,
+    /// Full logical bounds of the single output backing this capture.
+    pub output_rect: Option<Rect>,
     pub logical_rect: Option<(i32, i32, u32, u32)>,
     pub offset: (i32, i32),
     pub dimensions: Dimensions,
@@ -603,6 +607,7 @@ impl Monitor {
             compositor,
             output: None,
             transform: OutputTransform::Normal,
+            output_rect: None,
             logical_rect: None,
             offset: (0, 0),
             dimensions: Arc::new(RwLock::new((1280, 720))),
@@ -632,6 +637,7 @@ impl Monitor {
             compositor,
             output: None,
             transform: OutputTransform::Normal,
+            output_rect: None,
             logical_rect: opened.logical_rect,
             offset,
             dimensions: Arc::new(RwLock::new(opened.dimensions)),
@@ -658,7 +664,19 @@ impl Monitor {
                 let data = run("hyprctl", &["monitors", "-j"]).await?;
                 Self::hyprland(&serde_json::from_str(&data)?, monitors)
             }
+            Compositor::Sway => match run("swaymsg", &["-t", "get_outputs"]).await {
+                Ok(data) => Self::sway(&serde_json::from_str(&data)?, monitors),
+                Err(_) => Ok(Self::default_for(Compositor::Sway)),
+            },
             Compositor::Niri => {
+                if let Monitors::Select(name) = monitors {
+                    let data = run("niri", &["msg", "-j", "outputs"]).await?;
+                    let list = serde_json::from_str(&data)?;
+                    return Ok(Self::grim_output(GrimOutput::select(
+                        &Self::enabled_outputs(&list)?,
+                        name,
+                    )?));
+                }
                 let target = Self::focused_output().await?;
                 if !target.is_null()
                     && let Some(output) = Self::niri(&target, None)?
@@ -710,7 +728,6 @@ impl Monitor {
             }
             Compositor::GnomeWayland
             | Compositor::KdeWayland
-            | Compositor::Sway
             | Compositor::Windows
             | Compositor::None => Ok(Self::default_for(compositor)),
         }
@@ -785,6 +802,7 @@ impl Monitor {
                 compositor: Compositor::Windows,
                 output: Some(target.device_name.clone()),
                 transform: OutputTransform::Normal,
+                output_rect: Some((x, y, w, h)),
                 logical_rect: Some((x, y, w, h)),
                 offset: (x, y),
                 dimensions: Arc::new(RwLock::new((w, h))),
@@ -847,6 +865,7 @@ impl Monitor {
             compositor: Compositor::Windows,
             output: None,
             transform: OutputTransform::Normal,
+            output_rect: None,
             logical_rect: Some((offset.0, offset.1, w, h)),
             offset,
             dimensions: Arc::new(RwLock::new((w, h))),
@@ -944,6 +963,7 @@ impl Monitor {
             compositor,
             output: None,
             transform: OutputTransform::Normal,
+            output_rect: None,
             logical_rect: None,
             offset,
             dimensions: Arc::new(RwLock::new((w, h))),
@@ -982,62 +1002,42 @@ impl Monitor {
         Ok((name, (coordinate("x")?, coordinate("y")?, w, h)))
     }
 
+    fn hyprland_outputs(list: &Value) -> Result<Vec<GrimOutput<'_>>> {
+        list.as_array()
+            .context("No Hyprland outputs")?
+            .iter()
+            .filter(|v| v["disabled"] != true)
+            .map(|v| {
+                let (name, rect) = Self::hyprland_rect(v)?;
+                GrimOutput::new(Compositor::Hyprland, name, rect)
+            })
+            .collect()
+    }
+
     fn hyprland(list: &Value, monitors: &Monitors) -> Result<Self> {
         let outputs = list.as_array().context("No Hyprland outputs")?;
-        let target = outputs
-            .iter()
+        let mut active = outputs.iter().filter(|v| v["disabled"] != true);
+        let target = active
+            .clone()
             .find(|v| v["focused"] == true)
-            .or_else(|| outputs.first())
+            .or_else(|| active.next())
             .context("No Hyprland monitor")?;
-        let (name, (x, y, w, h)) = Self::hyprland_rect(target)?;
+        let (name, rect) = Self::hyprland_rect(target)?;
         match monitors {
-            Monitors::Focused | Monitors::Primary => Ok(Self::grim_output(GrimOutput {
-                compositor: Compositor::Hyprland,
+            Monitors::Focused | Monitors::Primary => Ok(Self::grim_output(GrimOutput::new(
+                Compositor::Hyprland,
                 name,
-                offset: (x, y),
-                dimensions: (w, h),
-                screen: scale_screen(w, h)?,
-                transform: OutputTransform::Normal,
-            })),
+                rect,
+            )?)),
             Monitors::All => Self::hyprland_all(outputs, name),
-            Monitors::Select(selector) => {
-                let active: Vec<(&str, Rect)> = outputs
-                    .iter()
-                    .filter(|v| v["disabled"] != true)
-                    .map(Self::hyprland_rect)
-                    .collect::<Result<Vec<_>>>()?;
-                let trimmed = selector.trim();
-                let picked = active
-                    .iter()
-                    .find(|(out_name, _)| out_name.eq_ignore_ascii_case(trimmed))
-                    .or_else(|| {
-                        trimmed
-                            .chars()
-                            .all(|c| c.is_ascii_digit())
-                            .then(|| trimmed.parse::<usize>().ok())
-                            .flatten()
-                            .and_then(|idx| idx.checked_sub(1).and_then(|i| active.get(i)))
-                    });
-                let Some((picked_name, (px, py, pw, ph))) = picked else {
-                    let names: Vec<_> = active.iter().map(|(n, _)| *n).collect();
-                    bail!(
-                        "Hyprland monitor {trimmed:?} not found; available monitors: {}",
-                        names.join(", ")
-                    );
-                };
-                Ok(Self::grim_output(GrimOutput {
-                    compositor: Compositor::Hyprland,
-                    name: picked_name,
-                    offset: (*px, *py),
-                    dimensions: (*pw, *ph),
-                    screen: scale_screen(*pw, *ph)?,
-                    transform: OutputTransform::Normal,
-                }))
-            }
+            Monitors::Select(selector) => Ok(Self::grim_output(GrimOutput::select(
+                &Self::hyprland_outputs(list)?,
+                selector,
+            )?)),
         }
     }
 
-    fn umbriel_rect(target: &Value) -> Result<Option<(&str, Rect, bool)>> {
+    fn umbriel_rect(target: &Value) -> Result<Option<(&str, Rect)>> {
         if target["enabled"] == false {
             return Ok(None);
         }
@@ -1079,80 +1079,24 @@ impl Monitor {
             .map(|v| i32::try_from(v).context("Invalid Umbriel monitor position"))
             .transpose()?
             .unwrap_or(0);
-        let focused = target["focused"] == true;
-        Ok(Some((name, (x, y, w, h), focused)))
+        Ok(Some((name, (x, y, w, h))))
+    }
+
+    fn umbriel_outputs(list: &Value) -> Result<Vec<GrimOutput<'_>>> {
+        list.as_array()
+            .context("No Umbriel outputs")?
+            .iter()
+            .filter_map(|v| Self::umbriel_rect(v).transpose())
+            .map(|parsed| {
+                let (name, rect) = parsed?;
+                GrimOutput::new(Compositor::Umbriel, name, rect)
+            })
+            .collect()
     }
 
     fn umbriel(list: &Value, monitors: &Monitors) -> Result<Self> {
-        let raw = list.as_array().context("No Umbriel outputs")?;
-        let mut active: Vec<(&str, Rect, bool)> = Vec::new();
-        for entry in raw {
-            if let Some(parsed) = Self::umbriel_rect(entry)? {
-                active.push(parsed);
-            }
-        }
-        let (focused_name, (fx, fy, fw, fh), _) = active
-            .iter()
-            .find(|(_, _, focused)| *focused)
-            .or_else(|| active.first())
-            .copied()
-            .context("No enabled Umbriel output")?;
-        match monitors {
-            Monitors::Focused | Monitors::Primary => Ok(Self::grim_output(GrimOutput {
-                compositor: Compositor::Umbriel,
-                name: focused_name,
-                offset: (fx, fy),
-                dimensions: (fw, fh),
-                screen: scale_screen(fw, fh)?,
-                transform: OutputTransform::Normal,
-            })),
-            Monitors::All => {
-                if active.len() < 2 {
-                    return Ok(Self::grim_output(GrimOutput {
-                        compositor: Compositor::Umbriel,
-                        name: focused_name,
-                        offset: (fx, fy),
-                        dimensions: (fw, fh),
-                        screen: scale_screen(fw, fh)?,
-                        transform: OutputTransform::Normal,
-                    }));
-                }
-                let shown: Vec<(&str, Rect)> = active
-                    .iter()
-                    .map(|(name, rect, _)| (*name, *rect))
-                    .collect();
-                Self::layout(Compositor::Umbriel, &shown, focused_name)
-            }
-            Monitors::Select(selector) => {
-                let trimmed = selector.trim();
-                let picked = active
-                    .iter()
-                    .find(|(out_name, _, _)| out_name.eq_ignore_ascii_case(trimmed))
-                    .or_else(|| {
-                        trimmed
-                            .chars()
-                            .all(|c| c.is_ascii_digit())
-                            .then(|| trimmed.parse::<usize>().ok())
-                            .flatten()
-                            .and_then(|idx| idx.checked_sub(1).and_then(|i| active.get(i)))
-                    });
-                let Some((picked_name, (px, py, pw, ph), _)) = picked else {
-                    let names: Vec<_> = active.iter().map(|(n, _, _)| *n).collect();
-                    bail!(
-                        "Umbriel monitor {trimmed:?} not found; available monitors: {}",
-                        names.join(", ")
-                    );
-                };
-                Ok(Self::grim_output(GrimOutput {
-                    compositor: Compositor::Umbriel,
-                    name: picked_name,
-                    offset: (*px, *py),
-                    dimensions: (*pw, *ph),
-                    screen: scale_screen(*pw, *ph)?,
-                    transform: OutputTransform::Normal,
-                }))
-            }
-        }
+        let outputs = Self::umbriel_outputs(list)?;
+        Self::choose_output(list, &outputs, monitors)
     }
 
     /// Map the bounding box of several outputs to one video frame.
@@ -1170,6 +1114,7 @@ impl Monitor {
             transform: OutputTransform::Normal,
         });
         monitor.output = None;
+        monitor.output_rect = None;
         monitor.outputs = shown
             .iter()
             .map(|(name, rect)| OutputRect {
@@ -1414,6 +1359,7 @@ impl Monitor {
             compositor,
             transform,
             output: Some(name.to_owned()),
+            output_rect: Some((offset.0, offset.1, w, h)),
             logical_rect: Some((offset.0, offset.1, w, h)),
             offset,
             dimensions: Arc::new(RwLock::new((w, h))),
@@ -1759,6 +1705,11 @@ impl Capture {
         )
     }
 
+    pub(crate) fn is_cropped(&self) -> bool {
+        matches!(&self.source, Source::Linux(target) if target.borrow().as_ref()
+            .is_some_and(|d| d.monitor.crop_in_output().is_some()))
+    }
+
     pub(crate) fn layout(&self) -> Option<String> {
         match &self.source {
             Source::Linux(target) => target.borrow().as_ref()?.monitor.describe_layout(),
@@ -2001,14 +1952,16 @@ async fn capture_grim(
     }
     let mut cmd = grim_command();
     let scale = || monitor.screen.height as f64 / monitor.dimensions.read().unwrap().1 as f64;
-    if let Some(output) = &monitor.output {
-        cmd.arg("-o").arg(output).arg("-s").arg(scale().to_string());
-    } else if let Some((x, y, w, h)) = monitor.logical_rect.filter(|_| !monitor.outputs.is_empty())
+    if let Some((x, y, w, h)) = monitor
+        .logical_rect
+        .filter(|_| !monitor.outputs.is_empty() || monitor.crop_in_output().is_some())
     {
         cmd.arg("-g")
             .arg(format!("{x},{y} {w}x{h}"))
             .arg("-s")
             .arg(scale().to_string());
+    } else if let Some(output) = &monitor.output {
+        cmd.arg("-o").arg(output).arg("-s").arg(scale().to_string());
     }
     let bytes = output(cmd.arg("-"), GRIM_TIMEOUT).await?;
     if stale.is_some_and(StaleCheck::is_stale) {

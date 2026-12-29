@@ -206,7 +206,7 @@ async fn open_wayland_overlay(monitor: &Monitor, typewriter: bool) -> Option<Ren
                 height,
             })
     };
-    match Renderer::wayland(monitor.screen, target, typewriter).await {
+    match Renderer::wayland(monitor.screen, target, monitor.crop_in_output(), typewriter).await {
         Ok(renderer) => {
             println!("[OVERLAY] Wayland layer ready");
             Some(renderer)
@@ -224,6 +224,7 @@ async fn open_wayland_overlay(monitor: &Monitor, typewriter: bool) -> Option<Ren
 
 impl Backend {
     pub async fn open(opts: &Options) -> Result<Self> {
+        opts.validate_region()?;
         let (mut screen, capture, renderer, input) = match opts.mode {
             Mode::Sandbox => {
                 let renderer = Renderer::sandbox(opts.demo() || !opts.steer_on_step2.is_empty())?;
@@ -240,30 +241,45 @@ impl Backend {
                 if !monitors.is_primary_or_focused()
                     && !matches!(
                         compositor,
-                        Compositor::Hyprland | Compositor::Umbriel | Compositor::X11
+                        Compositor::Hyprland
+                            | Compositor::Sway
+                            | Compositor::Umbriel
+                            | Compositor::X11
                     )
+                    && !(compositor == Compositor::Niri
+                        && matches!(monitors, crate::options::Monitors::Select(_)))
                 {
                     eprintln!(
-                        "[LINUX] --monitors {monitors} requires X11, Hyprland, or Umbriel; using the default capture"
+                        "[LINUX] --monitors {monitors} requires X11, Hyprland, Sway, or Umbriel; using the default capture"
                     );
                 }
                 #[cfg(target_os = "linux")]
-                let (monitor, portal_input) =
-                    if compositor.uses_portal() && !opts.print_context && !opts.demo {
-                        let opened = portal::open(opts.portal_input(), opts.fps()).await?;
-                        let mut monitor = Monitor::from_portal(compositor, &opened);
-                        if compositor == Compositor::KdeWayland {
-                            split_kde_workspace(&mut monitor).await;
-                        }
-                        (monitor, opened.input)
-                    } else if compositor == Compositor::KdeWayland && opts.demo {
-                        (kde_preview_monitor().await, None)
-                    } else {
-                        (Monitor::detect_with(compositor, &monitors).await?, None)
-                    };
+                let (monitor, portal_input) = if let Some(region) = opts.region() {
+                    (
+                        Monitor::detect_region(compositor, &monitors, region).await?,
+                        None,
+                    )
+                } else if compositor.uses_portal() && !opts.print_context && !opts.demo {
+                    let opened = portal::open(opts.portal_input(), opts.fps()).await?;
+                    let mut monitor = Monitor::from_portal(compositor, &opened);
+                    if compositor == Compositor::KdeWayland {
+                        split_kde_workspace(&mut monitor).await;
+                    }
+                    (monitor, opened.input)
+                } else if compositor == Compositor::KdeWayland && opts.demo {
+                    (kde_preview_monitor().await, None)
+                } else {
+                    (Monitor::detect_with(compositor, &monitors).await?, None)
+                };
                 #[cfg(not(target_os = "linux"))]
-                let (monitor, portal_input) =
-                    (Monitor::detect_with(compositor, &monitors).await?, None);
+                let (monitor, portal_input) = if let Some(region) = opts.region() {
+                    (
+                        Monitor::detect_region(compositor, &monitors, region).await?,
+                        None,
+                    )
+                } else {
+                    (Monitor::detect_with(compositor, &monitors).await?, None)
+                };
                 let typewriter = opts.typewriter_enabled();
                 let renderer = if opts.overlay() {
                     open_linux_overlay(&monitor, opts, typewriter).await?

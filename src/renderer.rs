@@ -174,9 +174,10 @@ impl Renderer {
     pub async fn wayland(
         screen: Screen,
         target: Option<OutputTarget>,
+        crop: Option<(i32, i32, u32, u32)>,
         typewriter: bool,
     ) -> Result<Self> {
-        Self::wayland_view(screen, target, None, Arc::default(), typewriter).await
+        Self::wayland_view(screen, target, crop, None, Arc::default(), typewriter).await
     }
 
     /// Every surface gets the same layout so reply placement agrees across crops.
@@ -194,6 +195,7 @@ impl Renderer {
                 Self::wayland_view(
                     screen,
                     Some(OutputTarget::Name(name.clone())),
+                    None,
                     Some(view),
                     views.clone(),
                     typewriter,
@@ -271,6 +273,7 @@ impl Renderer {
     async fn wayland_view(
         screen: Screen,
         target: Option<OutputTarget>,
+        crop: Option<(i32, i32, u32, u32)>,
         view: Option<View>,
         views: Arc<[View]>,
         typewriter: bool,
@@ -281,8 +284,14 @@ impl Renderer {
         thread::Builder::new()
             .name("overlay".into())
             .spawn(move || {
-                match crate::overlay::Overlay::open(screen, target.as_ref(), view, true, typewriter)
-                {
+                match crate::overlay::Overlay::open(
+                    screen,
+                    target.as_ref(),
+                    crop,
+                    view,
+                    true,
+                    typewriter,
+                ) {
                     Ok(mut overlay) => {
                         overlay.set_text_areas(&views);
                         if started.send(Ok(())).is_ok()
@@ -306,6 +315,7 @@ impl Renderer {
     pub async fn wayland(
         _screen: Screen,
         _target: Option<OutputTarget>,
+        _crop: Option<(i32, i32, u32, u32)>,
         _typewriter: bool,
     ) -> Result<Self> {
         bail!("Wayland overlay is only supported on Linux")

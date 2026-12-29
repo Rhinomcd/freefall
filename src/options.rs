@@ -123,7 +123,134 @@ impl Mode {
     }
 }
 
-/// Which monitor(s) a desktop session shares (X11, Hyprland, or Umbriel on Linux, or Windows).
+/// A region in global logical desktop coordinates, resolved when capture opens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureRegion {
+    Left,
+    Center,
+    Right,
+    Active,
+    Rect {
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+    },
+}
+
+impl CaptureRegion {
+    pub fn validate(self) -> Result<()> {
+        if let Self::Rect {
+            x,
+            y,
+            width,
+            height,
+        } = self
+        {
+            ensure!(
+                (64..=65536).contains(&width) && (64..=65536).contains(&height),
+                "Region width and height must each be between 64 and 65536"
+            );
+            ensure!(
+                i32::try_from(i64::from(x) + i64::from(width)).is_ok()
+                    && i32::try_from(i64::from(y) + i64::from(height)).is_ok(),
+                "Region extends beyond the desktop coordinate range"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl std::fmt::Display for CaptureRegion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Left => f.write_str("left"),
+            Self::Center => f.write_str("center"),
+            Self::Right => f.write_str("right"),
+            Self::Active => f.write_str("active"),
+            Self::Rect {
+                x,
+                y,
+                width,
+                height,
+            } => write!(f, "{x},{y} {width}x{height}"),
+        }
+    }
+}
+
+impl std::str::FromStr for CaptureRegion {
+    type Err = anyhow::Error;
+
+    fn from_str(raw: &str) -> Result<Self> {
+        fn offset(input: &str) -> Option<(i32, &str)> {
+            let signed = match input.as_bytes().first()? {
+                b'+' => &input[1..],
+                b'-' => input,
+                _ => return None,
+            };
+            let digits = signed.strip_prefix('-').unwrap_or(signed);
+            let rest = digits.trim_start_matches(|c: char| c.is_ascii_digit());
+            Some((signed[..signed.len() - rest.len()].parse().ok()?, rest))
+        }
+
+        fn rectangle(spec: &str) -> Option<CaptureRegion> {
+            let (size, x, y) = if let Some((origin, size)) = spec.split_once(char::is_whitespace) {
+                let (x, y) = origin.split_once(',')?;
+                (size.trim_start(), x.parse().ok()?, y.parse().ok()?)
+            } else {
+                let (size, offsets) = spec.split_at(spec.find(['+', '-'])?);
+                let (x, offsets) = offset(offsets)?;
+                let (y, rest) = offset(offsets)?;
+                if !rest.is_empty() {
+                    return None;
+                }
+                (size, x, y)
+            };
+            let (width, height) = size.split_once('x')?;
+            Some(CaptureRegion::Rect {
+                x,
+                y,
+                width: width.parse().ok()?,
+                height: height.parse().ok()?,
+            })
+        }
+
+        ensure!(
+            !raw.chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
+            "Region must be single-line text"
+        );
+        let region = match raw.trim().to_ascii_lowercase().as_str() {
+            "left" => Self::Left,
+            "center" => Self::Center,
+            "right" => Self::Right,
+            "active" => Self::Active,
+            spec => rectangle(spec).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Use left, center, right, active, 'X,Y WxH' or 'WxH+X+Y' for --region"
+                )
+            })?,
+        };
+        region.validate()?;
+        Ok(region)
+    }
+}
+
+impl Serialize for CaptureRegion {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for CaptureRegion {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// Which monitor(s) a desktop session shares (X11 or Wayland on Linux, or Windows).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Monitors {
     /// The monitor focused when the session starts (primary monitor on Windows).
@@ -419,9 +546,12 @@ pub struct Options {
     #[arg(skip)]
     pub(crate) replies:
         Option<tokio::sync::watch::Sender<crate::x11_overlay::replies::Preferences>>,
-    /// Monitors to share on X11, Hyprland, Umbriel, or Windows: `focused`, `primary`, `all`, or a monitor name/index.
+    /// Monitors to share on X11, Hyprland, Sway, Umbriel, or Windows: `focused`, `primary`, `all`, or a monitor name/index.
     #[arg(long, value_name = "WHICH", visible_alias = "display")]
     monitors: Option<Monitors>,
+    /// Share part of one Wayland output: left, center, right, active, "X,Y WxH" or "WxH+X+Y".
+    #[arg(long, value_name = "SPEC", allow_hyphen_values = true)]
+    region: Option<CaptureRegion>,
     /// Read settings from TOML or JSON instead of $XDG_CONFIG_HOME/freefall/config.toml (fallback: session.json).
     #[arg(long, visible_alias = "config", value_name = "FILE")]
     pub session_config: Option<PathBuf>,
@@ -746,6 +876,25 @@ impl Options {
         }
     }
 
+    pub fn region(&self) -> Option<CaptureRegion> {
+        self.region.or(self.loaded_config.region)
+    }
+
+    pub(crate) fn validate_region(&self) -> Result<()> {
+        if let Some(region) = self.region() {
+            region.validate()?;
+            ensure!(
+                self.monitors() != Monitors::All,
+                "--region cannot be combined with --monitors all"
+            );
+            ensure!(
+                self.mode == Mode::Linux,
+                "--region requires --mode linux on Hyprland, Sway, Niri or Umbriel"
+            );
+        }
+        Ok(())
+    }
+
     pub fn monitors(&self) -> Monitors {
         self.session_monitors
             .clone()
@@ -973,6 +1122,7 @@ impl Options {
             (self.webos_mjpeg_url.is_some(), "--webos-mjpeg-url"),
             (self.no_webos_toasts, "--no-webos-toasts"),
             (self.monitors.is_some(), "--monitors"),
+            (self.region.is_some(), "--region"),
             (self.typewriter, "--typewriter"),
             (self.no_typewriter, "--no-typewriter"),
             (self.task_memory, "--task-memory"),
@@ -1078,6 +1228,7 @@ impl Options {
         if self.demo {
             self.loaded_config.typewriter = config.typewriter;
             self.loaded_config.monitors = config.monitors;
+            self.loaded_config.region = config.region;
             return Ok(());
         }
         self.loaded_config_path = Some(path);
@@ -1093,6 +1244,7 @@ impl Options {
     }
 
     pub fn validate(&self) -> Result<()> {
+        self.validate_region()?;
         ensure!(
             !self.mode.is_remote() || !(self.task_memory || self.reset_task_memory),
             "Task memory is available for desktop and sandbox sessions only"
@@ -2425,6 +2577,7 @@ argv = ["uname", "-sm"]
             system_audio: Some(false),
             overlay: Some(true),
             monitors: Some(Monitors::Focused),
+            region: None,
             typewriter: Some(true),
             task_memory: Some(true),
             windows_input_grace_ms: Some(2500),
@@ -2530,6 +2683,105 @@ argv = ["uname", "-sm"]
         assert!(plain.planner_enabled());
         assert!(plain.wake_word_enabled());
         assert_eq!(plain.wake_config().start_phrases, vec!["config start"]);
+    }
+
+    #[test]
+    fn capture_regions_accept_slurp_and_signed_geometry() -> Result<()> {
+        for (spec, canonical) in [
+            ("LEFT", "left"),
+            ("Center", "center"),
+            ("right", "right"),
+            ("aCtIvE", "active"),
+            ("-1920,0  1920x1080", "-1920,0 1920x1080"),
+            ("2560x1440+1280+1080", "1280,1080 2560x1440"),
+            ("1920x1080-100+50", "-100,50 1920x1080"),
+            ("1920x1080+-100+50", "-100,50 1920x1080"),
+            ("64x65536-32-100", "-32,-100 64x65536"),
+        ] {
+            let parsed: CaptureRegion = spec.parse()?;
+            assert_eq!(parsed.to_string(), canonical);
+            assert_eq!(canonical.parse::<CaptureRegion>()?, parsed);
+        }
+        for spec in [
+            "",
+            "all",
+            "center\n",
+            "0,0\t640x480",
+            "0,0 63x64",
+            "0,0 64x63",
+            "65537x64+0+0",
+            "64x4294967296+0+0",
+            "2147483647,0 64x64",
+            "0,2147483647 64x64",
+            "-2147483649,0 64x64",
+            "640x480+1",
+            "64x64+1+2+3",
+            "64x64++1+2",
+            "0,0 640x480 extra",
+        ] {
+            assert!(spec.parse::<CaptureRegion>().is_err(), "{spec:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn region_defaults_reload_and_yield_to_cli() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let config = dir.path().join("freefall");
+        fs::create_dir(&config)?;
+        fs::write(config.join("session.json"), r#"{"region":"right"}"#)?;
+        let mut opts = Options::parse_from(["freefall", "--mode", "linux"]);
+        opts.load_session_config_in(Some(dir.path()))?;
+        assert_eq!(opts.region(), Some(CaptureRegion::Right));
+        fs::write(config.join("config.toml"), "region = 'center'")?;
+        opts.load_session_config_in(Some(dir.path()))?;
+        assert_eq!(opts.region(), Some(CaptureRegion::Center));
+        for flag in ["--demo", "--print-context"] {
+            let mut opts = Options::try_parse_from([
+                "freefall",
+                "--mode",
+                "linux",
+                flag,
+                "--region",
+                "-1920,0 1920x1080",
+            ])?;
+            opts.load_session_config_in(Some(dir.path()))?;
+            assert_eq!(opts.region(), Some("-1920,0 1920x1080".parse()?));
+            assert_eq!(opts.loaded_config.region, Some(CaptureRegion::Center));
+            assert!(opts.cli_config_override_flags().contains(&"--region"));
+        }
+        opts.set_monitors(Monitors::All);
+        assert_eq!(
+            opts.validate().unwrap_err().to_string(),
+            "--region cannot be combined with --monitors all"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn region_requires_one_linux_output() {
+        for mode in ["sandbox", "windows", "android", "ios", "webos"] {
+            let opts = Options::parse_from(["freefall", "--mode", mode, "--region", "center"]);
+            assert!(
+                opts.validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Hyprland, Sway, Niri or Umbriel")
+            );
+        }
+        let opts = Options::parse_from([
+            "freefall",
+            "--mode",
+            "linux",
+            "--monitors",
+            "all",
+            "--region",
+            "left",
+        ]);
+        assert_eq!(
+            opts.validate().unwrap_err().to_string(),
+            "--region cannot be combined with --monitors all"
+        );
     }
 
     #[test]

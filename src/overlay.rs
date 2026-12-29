@@ -551,6 +551,7 @@ mod linux {
         pub fn open(
             screen: Screen,
             target: Option<&OutputTarget>,
+            crop: Option<(i32, i32, u32, u32)>,
             view: Option<View>,
             visible: bool,
             typewriter: bool,
@@ -600,14 +601,26 @@ mod linux {
                 &q,
                 (),
             );
-            layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
+            if let Some((x, y, width, height)) = crop {
+                layer.set_anchor(Anchor::Top | Anchor::Left);
+                layer.set_size(width, height);
+                layer.set_margin(y, 0, 0, x);
+            } else {
+                layer.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
+                layer.set_size(0, 0);
+            }
             layer.set_exclusive_zone(-1);
             layer.set_keyboard_interactivity(KeyboardInteractivity::None);
-            layer.set_size(0, 0);
             surface.commit();
             queue.roundtrip(&mut state)?;
             while !state.resized && !state.closed {
                 queue.blocking_dispatch(&mut state)?;
+            }
+            if let Some((_, _, width, height)) = crop {
+                ensure!(
+                    state.dimensions == (width, height),
+                    "Compositor changed overlay region size"
+                );
             }
             let mut overlay = Self {
                 conn,
@@ -696,6 +709,7 @@ mod linux {
                 match Self::open(
                     screen,
                     Some(&OutputTarget::Name(name)),
+                    None,
                     self.view,
                     self.visible,
                     self.ink.typewriter_enabled(),

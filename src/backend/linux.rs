@@ -333,6 +333,9 @@ impl Linux {
     fn niri(&self) -> bool {
         self.monitor.compositor == Compositor::Niri
     }
+    fn follows_niri_focus(&self) -> bool {
+        self.niri() && self.monitor.crop_in_output().is_none()
+    }
     fn hyprland(&self) -> bool {
         self.monitor.compositor == Compositor::Hyprland
     }
@@ -500,7 +503,7 @@ impl Linux {
                 // EOF round-trips all releases before focus can warp the pointer.
                 self.stop_devices().await?;
             }
-            self.focus_uncertain = true;
+            self.focus_uncertain = self.follows_niri_focus();
         }
         Ok(())
     }
@@ -510,7 +513,7 @@ impl Linux {
             self.release_buttons().await?;
             self.hyprland_input = HyprlandInput::Undecided;
         }
-        if !self.niri() {
+        if !self.follows_niri_focus() {
             return Ok(());
         }
         self.stop_devices().await?;
@@ -541,6 +544,7 @@ impl Linux {
                 *overlay = Renderer::wayland(
                     next.screen,
                     next.output.clone().map(crate::overlay::OutputTarget::Name),
+                    next.crop_in_output(),
                     self.typewriter,
                 )
                 .await?;
@@ -555,7 +559,7 @@ impl Linux {
 
     pub(super) async fn sync_niri_monitor(&mut self, renderer: &Renderer) -> Result<()> {
         self.check_input()?;
-        if !self.niri() {
+        if !self.follows_niri_focus() {
             return Ok(());
         }
         ensure!(self.capture.borrow().is_some(), "Niri display unavailable");
@@ -624,7 +628,10 @@ impl Linux {
                         .as_deref()
                         .context("Missing Niri output name")?,
                 ])
-            } else if self.umbriel() || self.hyprland() {
+            } else if self.umbriel()
+                || self.hyprland()
+                || self.monitor.compositor == Compositor::Sway
+            {
                 self.monitor
                     .output
                     .as_deref()
@@ -779,8 +786,16 @@ impl Linux {
         Ok(self.monitor.position(cursor))
     }
 
+    async fn move_virtual_pointer(&mut self, cursor: Cursor) -> Result<()> {
+        let (x, y, width, height) = self.monitor.virtual_pointer_motion(cursor);
+        self.send_device_input(json!({
+            "op":"move", "x":x, "y":y, "width":width, "height":height,
+            "transform":self.monitor.virtual_pointer_transform(),
+        }))
+        .await
+    }
+
     async fn move_to(&mut self, cursor: Cursor) -> Result<()> {
-        let Cursor { x, y } = cursor;
         #[cfg(target_os = "linux")]
         if let Some(desktop) = &self.monitor.x11 {
             if !self.buttons.is_empty() {
@@ -790,12 +805,7 @@ impl Linux {
         }
         let (sx, sy) = self.pointer_position(cursor)?;
         if self.requires_virtual_input() {
-            let screen = self.monitor.screen;
-            self.send_device_input(json!({
-                "op":"move", "x":x, "y":y, "width":screen.width, "height":screen.height,
-                "transform":self.monitor.transform,
-            }))
-            .await?;
+            self.move_virtual_pointer(cursor).await?;
         } else if self.hyprland() {
             // hyprctl warps the seat cursor in layout coordinates. Button
             // events go through zwlr_virtual_pointer; Hyprland delivers those
@@ -808,13 +818,7 @@ impl Linux {
             )
             .await?;
             if virtual_ok {
-                let screen = self.monitor.screen;
-                self.send_device_input(json!({
-                    "op":"move", "x":x, "y":y,
-                    "width":screen.width, "height":screen.height,
-                    "transform":self.monitor.transform,
-                }))
-                .await?;
+                self.move_virtual_pointer(cursor).await?;
             }
         } else if self.portal_scoped() {
             let screen = self.monitor.screen;
@@ -849,7 +853,7 @@ impl Linux {
 
     async fn ensure_output_cursor(&mut self) -> Result<()> {
         self.monitor.check_hyprland_pointer(self.cursor)?;
-        if self.niri() {
+        if self.niri() || self.monitor.crop_in_output().is_some() {
             self.move_to(self.cursor).await?;
         }
         Ok(())
@@ -1961,6 +1965,81 @@ mod display_tests {
             };
             reply.send(Ok(())).unwrap();
         })
+    }
+
+    #[test]
+    fn cropped_niri_actions_do_not_retarget_on_focus_or_restore() -> Result<()> {
+        isolated_on(
+            "backend::linux::display_tests::cropped_niri_actions_do_not_retarget_on_focus_or_restore",
+            "NIRI_SOCKET",
+            async {
+                wayland_worker()?;
+                let mut opts = niri_action_options()?;
+                opts.loaded_config.region = Some("-2000,100 1280x720".parse()?);
+                let mut desktop = Backend::open(&opts).await?;
+                desktop.renderer = Some(Renderer::sandbox(false)?);
+                fs::write("focus", DP3)?;
+                desktop
+                    .execute(&json!({"type":"computer.text","text":"@ff next"}))
+                    .await?;
+                desktop.restore_display().await?;
+                assert!(desktop.capture.is_cropped());
+                desktop.execute(&json!({"type":"computer.click"})).await?;
+                desktop.reset().await?;
+                assert_eq!(fs::read_to_string("output")?, "--output DP-2\n");
+                assert_eq!(
+                    wayland_packets()?[0],
+                    json!({"op":"move","x":1200,"y":460,"width":2560,"height":1440,"transform":"Flipped180"})
+                );
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn cropped_hyprland_click_warps_and_moves_the_bound_pointer() -> Result<()> {
+        isolated_on(
+            "backend::linux::display_tests::cropped_hyprland_click_warps_and_moves_the_bound_pointer",
+            "HYPRLAND_INSTANCE_SIGNATURE",
+            async {
+                wayland_worker()?;
+                fs::write(
+                    "monitors",
+                    r#"[{"name":"DP-1","x":0,"y":1080,"width":5120,"height":1440}]"#,
+                )?;
+                let mut opts = linux_options();
+                opts.loaded_config.region = Some("left".parse()?);
+                let mut desktop = Backend::open(&opts).await?;
+                desktop.execute(&json!({"type":"computer.click"})).await?;
+                desktop.reset().await?;
+                assert!(fs::read_to_string("calls")?.contains("dispatch movecursor 1280 1800"));
+                assert_eq!(
+                    wayland_packets()?[0],
+                    json!({"op":"move","x":1280,"y":720,"width":5120,"height":1440,"transform":"Normal"})
+                );
+                Ok(())
+            },
+        )
+    }
+
+    #[test]
+    fn missing_swaymsg_only_falls_back_without_a_region() -> Result<()> {
+        isolated_on(
+            "backend::linux::display_tests::missing_swaymsg_only_falls_back_without_a_region",
+            "SWAYSOCK",
+            async {
+                let mut opts = linux_options();
+                let fallback = Backend::open(&opts).await?;
+                assert_eq!((fallback.screen.width, fallback.screen.height), (1280, 720));
+                opts.loaded_config.region = Some("center".parse()?);
+                let error = Backend::open(&opts)
+                    .await
+                    .err()
+                    .context("Unexpected full output")?;
+                assert!(error.to_string().contains("swaymsg"));
+                Ok(())
+            },
+        )
     }
 
     #[test]

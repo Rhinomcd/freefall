@@ -65,6 +65,13 @@ impl Screen {
         let x11_replies = false;
         let mut session =
             self.session_with_bindings(opts, &bindings, displays.as_deref(), x11_replies);
+        if capture.is_cropped()
+            && let Some(context) = session["context"].as_str()
+        {
+            session["context"] = Value::String(format!(
+                "{context}\nThe video shows a cropped region of one display."
+            ));
+        }
         if let Some(layout) = capture.layout()
             && let Some(context) = session["context"].as_str()
         {

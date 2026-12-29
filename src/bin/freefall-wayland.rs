@@ -655,6 +655,23 @@ mod wayland {
     }
 
     #[test]
+    fn rotated_crop_uses_the_full_logical_output_extents() {
+        // A 720x720 crop at (180, 600) on a portrait output.
+        assert_eq!(
+            inverse_transform(OutputTransform::Rotate270, 380, 800, 1440, 5120),
+            (4320, 380, 5120, 1440)
+        );
+        assert_eq!(
+            inverse_transform(OutputTransform::Rotate90, 180, 600, 1080, 1920),
+            (600, 900, 1920, 1080)
+        );
+        assert_eq!(
+            inverse_transform(OutputTransform::Rotate90, 540, 960, 1080, 1920),
+            (960, 540, 1920, 1080)
+        );
+    }
+
+    #[test]
     fn niri_pointer_inverts_logical_coordinates_and_extents() -> Result<()> {
         for (name, top_left, bottom_right) in [
             ("Normal", (3, 5, 120, 80), (113, 69, 120, 80)),
