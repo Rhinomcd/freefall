@@ -296,6 +296,8 @@ fn detect_compositor(env: DisplayEnv<'_>) -> Compositor {
     }
 }
 
+pub(crate) const MAX_VIDEO_WIDTH: u32 = 3840;
+
 pub(crate) fn scale_screen(width: u32, height: u32) -> Result<Screen> {
     ensure!(
         (1..=65536).contains(&width) && (1..=65536).contains(&height),
@@ -306,8 +308,13 @@ pub(crate) fn scale_screen(width: u32, height: u32) -> Result<Screen> {
         (2..=8192).contains(&scaled_width),
         "Unsupported display aspect ratio"
     );
+    let even_width = scaled_width.next_multiple_of(2);
+    ensure!(
+        even_width <= MAX_VIDEO_WIDTH,
+        "Desktop would require {even_width}×720. OpenH264 supports up to {MAX_VIDEO_WIDTH} pixels wide. Select one display"
+    );
     Ok(Screen {
-        width: scaled_width.next_multiple_of(2),
+        width: even_width,
         height: 720,
         ink: false,
     })
@@ -2421,6 +2428,21 @@ mod tests {
         desktop.execute(&list).await?;
         desktop.reset().await?;
         assert!(capture.jpeg().await? == plain);
+        Ok(())
+    }
+
+    #[test]
+    fn scale_screen_checks_the_even_video_width() -> Result<()> {
+        for (width, expected) in [(5120, 2560), (7040, 3520), (7680, 3840)] {
+            let screen = scale_screen(width, 1440)?;
+            assert_eq!((screen.width, screen.height), (expected, 720));
+        }
+        for (width, height) in [(7682, 1440), (3841, 720)] {
+            assert_eq!(
+                scale_screen(width, height).unwrap_err().to_string(),
+                "Desktop would require 3842×720. OpenH264 supports up to 3840 pixels wide. Select one display"
+            );
+        }
         Ok(())
     }
 

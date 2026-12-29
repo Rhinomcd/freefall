@@ -51,9 +51,39 @@ fn read_message(reader: &mut impl Read) -> Result<Option<Vec<u8>>> {
     Ok(Some(payload))
 }
 
-fn encoder() -> Result<Encoder> {
+fn target_bitrate_bps(width: usize, height: usize) -> u32 {
+    const BASE_PIXELS: u64 = 1280 * 720;
+    const BASE_BITRATE_BPS: u64 = 3_000_000;
+    const MAX_BITRATE_BPS: u64 = 9_000_000;
+
+    let bitrate = (width as u64)
+        .saturating_mul(height as u64)
+        .saturating_mul(BASE_BITRATE_BPS)
+        .saturating_add(BASE_PIXELS / 2)
+        / BASE_PIXELS;
+    bitrate.clamp(BASE_BITRATE_BPS, MAX_BITRATE_BPS) as u32
+}
+
+struct ActiveEncoder {
+    dimensions: (usize, usize),
+    encoder: Encoder,
+}
+
+fn encode_yuv(slot: &mut Option<ActiveEncoder>, yuv: &impl YUVSource) -> Result<Bytes> {
+    let dimensions = yuv.dimensions();
+    let active = match slot {
+        Some(active) if active.dimensions == dimensions => active,
+        _ => slot.insert(ActiveEncoder {
+            dimensions,
+            encoder: encoder(dimensions.0, dimensions.1)?,
+        }),
+    };
+    Ok(active.encoder.encode(yuv)?.to_vec().into())
+}
+
+fn encoder(width: usize, height: usize) -> Result<Encoder> {
     let config = EncoderConfig::new()
-        .bitrate(BitRate::from_bps(3_000_000))
+        .bitrate(BitRate::from_bps(target_bitrate_bps(width, height)))
         .max_frame_rate(FrameRate::from_hz(15.0))
         .profile(Profile::Baseline)
         .intra_frame_period(IntraFramePeriod::from_num_frames(20))
@@ -87,8 +117,9 @@ fn decode_jpeg_rgb(jpeg: &[u8]) -> Result<(Vec<u8>, (usize, usize))> {
     Ok((rgb, dims))
 }
 
+#[derive(Default)]
 struct FrameEncoder {
-    encoder: Encoder,
+    encoder: Option<ActiveEncoder>,
     /// Last ingested full video packet (JPEG or Raw), retained for duplicate
     /// detection, repeat-frame handling, zero-copy I420 slicing, and deferred
     /// conversion if a frame arrives before WebRTC reaches `Connected`.
@@ -105,19 +136,6 @@ struct FrameEncoder {
 }
 
 impl FrameEncoder {
-    fn new() -> Result<Self> {
-        Ok(Self {
-            encoder: encoder()?,
-            last_packet: Vec::new(),
-            cached_yuv: None,
-            prepared: false,
-            #[cfg(test)]
-            conversions: 0,
-            #[cfg(test)]
-            cache_hits: 0,
-        })
-    }
-
     fn ingest(&mut self, packet: Vec<u8>) -> Result<()> {
         match classify_packet(&packet)? {
             IncomingPacket::Repeat => {
@@ -161,7 +179,7 @@ impl FrameEncoder {
                 let u = &data[y_len..y_len + uv_len];
                 let v = &data[y_len + uv_len..];
                 let slices = YUVSlices::new((y, u, v), (w, h), (w, w / 2, w / 2));
-                Ok(self.encoder.encode(&slices)?.to_vec().into())
+                encode_yuv(&mut self.encoder, &slices)
             }
             IncomingPacket::Raw(RawFrameRef {
                 format: RawPixelFormat::Rgb24,
@@ -187,7 +205,7 @@ impl FrameEncoder {
                     self.prepared = true;
                 }
                 let yuv = self.cached_yuv.as_ref().context("missing cached YUV")?;
-                Ok(self.encoder.encode(yuv)?.to_vec().into())
+                encode_yuv(&mut self.encoder, yuv)
             }
             IncomingPacket::Jpeg(jpeg) => {
                 if self.prepared {
@@ -213,7 +231,7 @@ impl FrameEncoder {
                     self.prepared = true;
                 }
                 let yuv = self.cached_yuv.as_ref().context("missing cached YUV")?;
-                Ok(self.encoder.encode(yuv)?.to_vec().into())
+                encode_yuv(&mut self.encoder, yuv)
             }
             IncomingPacket::Repeat | IncomingPacket::Json(_) => {
                 bail!("unexpected cached packet type")
@@ -348,7 +366,7 @@ async fn run(
     };
     pc.set_remote_description(answer).await?;
 
-    let mut encoder = FrameEncoder::new()?;
+    let mut encoder = FrameEncoder::default();
     let mut previous = Instant::now();
     let mut last_report = previous;
     let mut frames = 0u64;
@@ -945,6 +963,109 @@ mod tests {
     }
 
     #[test]
+    fn bitrate_scales_with_frame_area_and_rounds_half_up() {
+        for (width, height, expected) in [
+            (1280, 720, 3_000_000),
+            (406, 720, 3_000_000),
+            (640, 360, 3_000_000),
+            (1282, 720, 3_004_688),
+            (1720, 720, 4_031_250),
+            (2560, 720, 6_000_000),
+            (1280, 1440, 6_000_000),
+            (3520, 720, 8_250_000),
+            (3840, 720, 9_000_000),
+            (3840, 2160, 9_000_000),
+            (usize::MAX, 720, 9_000_000),
+            (usize::MAX, usize::MAX, 9_000_000),
+        ] {
+            assert_eq!(
+                target_bitrate_bps(width, height),
+                expected,
+                "{width}×{height}"
+            );
+        }
+    }
+
+    fn stripe_luma(x: usize, y: usize, phase: usize) -> u8 {
+        let ink = match x {
+            0..48 => x.is_multiple_of(2),
+            48..96 => y.is_multiple_of(2),
+            _ => x % 8 == 1 || (x % 8 < 6 && matches!(y % 12, 1 | 5 | 9)),
+        };
+        if ink == phase.is_multiple_of(2) {
+            16
+        } else {
+            235
+        }
+    }
+
+    fn striped_frame(width: usize, phase: usize) -> Result<Vec<u8>> {
+        let mut data = vec![128; width * 720 * 3 / 2];
+        for y in 0..64 {
+            for x in 0..128 {
+                data[y * width + width - 128 + x] = stripe_luma(x, y, phase);
+            }
+        }
+        VideoFrame::i420(width as u32, 720, data)?.to_wire_bytes()
+    }
+
+    fn slice_nal_type(encoded: &[u8]) -> Option<u8> {
+        openh264::nal_units(encoded)
+            .map(|nal| nal[3] & 0x1f)
+            .find(|kind| matches!(kind, 1 | 5))
+    }
+
+    #[test]
+    fn ultrawide_stripes_survive_predicted_repeat_and_periodic_idr_frames() -> Result<()> {
+        for width in [2560, 3840] {
+            let mut codec = FrameEncoder::default();
+            let mut decoder = openh264::decoder::Decoder::new()?;
+            for frame in 0..=20 {
+                let phase = frame / 2;
+                let packet = if frame % 2 == 0 {
+                    striped_frame(width, phase)?
+                } else {
+                    REPEAT_FRAME_MAGIC.to_vec()
+                };
+                let encoded = codec.encode_packet(packet)?;
+                let expected_nal = if frame % 20 == 0 { 5 } else { 1 };
+                assert_eq!(
+                    slice_nal_type(&encoded),
+                    Some(expected_nal),
+                    "{width} frame {frame}"
+                );
+                let picture = decoder.decode(&encoded)?.context("missing wide frame")?;
+                assert_eq!(picture.dimensions(), (width, 720));
+                let mut max_error = 0;
+                for y in 0..64 {
+                    for x in 0..128 {
+                        let actual = picture.y()[y * picture.strides().0 + width - 128 + x];
+                        max_error = max_error.max(actual.abs_diff(stripe_luma(x, y, phase)));
+                    }
+                }
+                assert!(
+                    max_error < 32,
+                    "{width} frame {frame} luma error {max_error}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dimension_change_starts_an_independently_decodable_stream() -> Result<()> {
+        let mut codec = FrameEncoder::default();
+        for width in [1280, 2560] {
+            let encoded = codec.encode_packet(striped_frame(width, 0)?)?;
+            assert_eq!(slice_nal_type(&encoded), Some(5));
+            let mut decoder = openh264::decoder::Decoder::new()?;
+            let picture = decoder.decode(&encoded)?.context("missing initial IDR")?;
+            assert_eq!(picture.dimensions(), (width, 720));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn wide_desktop_jpeg_encodes_and_decodes_on_one_track() -> Result<()> {
         use image::{Rgb, RgbImage, codecs::jpeg::JpegEncoder};
         let source = RgbImage::from_fn(1846, 720, |x, y| {
@@ -956,7 +1077,7 @@ mod tests {
         });
         let mut jpeg = Vec::new();
         JpegEncoder::new_with_quality(&mut jpeg, 80).encode_image(&source)?;
-        let bytes = FrameEncoder::new()?.encode_packet(jpeg)?;
+        let bytes = FrameEncoder::default().encode_packet(jpeg)?;
         let mut decoder = openh264::decoder::Decoder::new()?;
         let picture = decoder.decode(&bytes)?.context("wide IDR frame missing")?;
         assert_eq!(picture.dimensions(), (1846, 720));
@@ -968,7 +1089,7 @@ mod tests {
 
     #[test]
     fn first_h264_frame_decodes_without_prior_state() -> Result<()> {
-        let mut codec = FrameEncoder::new()?;
+        let mut codec = FrameEncoder::default();
         let rgb_packet = VideoFrame::rgb24(128, 64, vec![128u8; 128 * 64 * 3])?.to_wire_bytes()?;
         let encoded = codec.encode_packet(rgb_packet)?;
         let mut decoder = openh264::decoder::Decoder::new()?;
@@ -984,7 +1105,7 @@ mod tests {
 
     #[test]
     fn raw_rgb24_and_i420_frames_encode_with_color_fidelity() -> Result<()> {
-        let mut codec = FrameEncoder::new()?;
+        let mut codec = FrameEncoder::default();
         let mut decoder = openh264::decoder::Decoder::new()?;
 
         // RGB24 solid red frame: BT.601 luma ~81, U ~90, V ~239.
@@ -1029,7 +1150,7 @@ mod tests {
 
     #[test]
     fn unchanged_frames_reuse_cached_yuv_and_preserve_keyframe_cadence() -> Result<()> {
-        let mut codec = FrameEncoder::new()?;
+        let mut codec = FrameEncoder::default();
         let mut decoder = openh264::decoder::Decoder::new()?;
 
         // Repeat before any full frame must fail.
@@ -1038,6 +1159,7 @@ mod tests {
         // Pre-connect ingest followed by Repeat after connecting converts lazily once.
         let dark_rgb = VideoFrame::rgb24(128, 64, vec![40u8; 128 * 64 * 3])?.to_wire_bytes()?;
         codec.ingest(dark_rgb.clone())?;
+        assert!(codec.encoder.is_none());
         assert_eq!(codec.conversions, 0);
         codec.ingest(REPEAT_FRAME_MAGIC.to_vec())?;
         let first = codec.encode_current()?;

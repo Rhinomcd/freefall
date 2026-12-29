@@ -228,11 +228,6 @@ impl Layout {
         };
         bounds.validate()?;
         let screen = scale_screen(width, height)?;
-        ensure!(
-            screen.width <= 3840,
-            "Desktop would require {}×720. OpenH264 supports up to 3840 pixels wide. Select one display",
-            screen.width
-        );
         Ok(Self {
             regions,
             bounds,

@@ -11,8 +11,8 @@ use bytes::Bytes;
 use image::{ExtendedColorType, RgbImage, codecs::jpeg::JpegEncoder};
 
 /// Maximum length-prefixed stdin packet between `freefall` and `freefall-rtc`.
-/// Sized for uncompressed RGB24 frames up to max scaled ultrawide resolutions
-/// (8192x720 RGB24 is 17.7 MiB).
+/// The transport can carry 8192×720 RGB24 (17.7 MiB). OpenH264 limits
+/// scaled desktops to 3840 pixels wide.
 pub const MAX_MEDIA_PACKET_SIZE: usize = 24 * 1024 * 1024;
 
 /// 4-byte magic prefix for raw uncompressed video frames (`\x00FFR`).
