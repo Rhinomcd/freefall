@@ -362,6 +362,27 @@ mod tests {
     }
 
     #[test]
+    fn hyprland_explicit_crop_resolves_ambiguous_scale_steps() -> Result<()> {
+        let rect = (100, 100, 800, 600);
+        for (width, height, reported, native, (w, h), expected) in [
+            (3840, 2160, 1.88, 1.875, (2048, 1152), (120, 120, 960, 720)),
+            (2880, 1800, 1.12, 1.125, (2560, 1600), (113, 113, 900, 675)),
+            (2256, 1504, 1.18, 1.175, (1920, 1280), (118, 118, 940, 705)),
+        ] {
+            let list = json!([{"name":"DP-1","width":width,"height":height,"scale":reported}]);
+            let outputs = Monitor::hyprland_outputs(&list)?;
+            let monitor = Monitor::resolve_rect(&outputs, &Monitors::Focused, rect, false)?;
+            assert_eq!(monitor.output_scale, native);
+            assert_eq!(monitor.output_rect, Some((0, 0, w, h)));
+            assert_eq!(monitor.logical_rect, Some(rect));
+            let crop = GrimCrop::new(&monitor).unwrap();
+            let pixels = |logical| (f64::from(logical) * crop.scale) as u32;
+            assert_eq!(crop.pixels((pixels(w), pixels(h)))?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn niri_crop_accepts_one_logical_pixel_of_fractional_rounding() -> Result<()> {
         let target = json!({"name":"DP-1","logical":{
             "x":0,"y":0,"width":1706,"height":960,"scale":1.5,"transform":"Normal"
